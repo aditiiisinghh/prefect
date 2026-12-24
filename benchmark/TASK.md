@@ -1,143 +1,106 @@
-# Transactionally Safe Deployment Concurrency Lease Management
+# Transaction-Safe Deployment Concurrency Lease Management
 
-## Problem statement
+## Problem
 
-Deployment concurrency capacity is stored in `ConcurrencyLimitV2.active_slots`,
-while lease records live in a separate lease store. Failures between these
-systems and races among orchestration, deletion, API, and reaper paths can leak
-capacity or decrement another run's slot. Implement durable SQL ownership for
-deployment leases while preserving the existing global concurrency API and its
-aggregate active-slot behavior.
-
-## Architectural decision
-
-Keep `ConcurrencyLimitV2.active_slots` as the public aggregate. Add SQL claim
-rows for deployment-owned slots. A claim identifies a lease, limit, and slot
-count. Deployment acquisition/release changes the aggregate and claim in one
-SQL transaction. Generic global decrements remain supported, but may only
-reduce the aggregate down to the number of currently claimed deployment slots.
-This permits deployment and global callers to share a limit without allowing a
-global release to consume deployment-owned capacity. Generic global slots
-remain unclaimed and keep their existing API semantics.
-
-The external lease store remains the timer and client-facing lease record, not
-the authority for changing deployment accounting. Claim-aware renewal and
-expiry work serialize on the SQL claim. External revocation happens after SQL
-commit. An external lease created for an acquisition whose SQL transaction
-rolls back has no claim; the reaper removes that orphan without decrementing
-capacity.
-
-## Repository context
-
-Start from the pinned repository baseline. Inspect
-`formal/tla/deployment-concurrency/README.md`,
-`src/prefect/server/orchestration/core_policy.py`,
-`src/prefect/server/models/concurrency_limits_v2.py`,
-`src/prefect/server/models/flow_runs.py`,
-`src/prefect/server/services/repossessor.py`,
-`src/prefect/server/api/concurrency_limits_v2.py`, the lease storage interface,
-ORM models, migrations, and the corresponding `tests/server` coverage. The
-bounded TLA+ model is not proof of implementation correctness.
+Prefect tracks concurrency usage in a database and represents active leases in
+a separate lease store. Failures and concurrent orchestration, API, deletion,
+and cleanup operations can leave those records inconsistent. Implement a
+transaction-safe lease lifecycle while preserving existing public behavior.
 
 ## Required behaviour
 
-- Acquire aggregate capacity and create its durable claim in the same SQL
-  transaction. Rollback must remove both effects. Unclaimed external lease
-  remnants must never authorize a decrement.
-- Release by lease identity at most once. Duplicate terminal, API, deletion,
-  or reaper work must not decrement a replacement claim.
-- Serialize claim-aware renewal and expiry. Reaper queue items are hints and
-  must recheck the current lease while holding the SQL claim lock.
-- If a PENDING run reacquires a lease and a later orchestration rule nullifies
-  or replaces the transition, release the replacement claim and lease.
-- Preserve lease identity and capacity through in-process retries and a
-  blocking pause. Release capacity on terminal exits, reschedule pauses, and
-  single or bulk flow-run deletion.
-- Keep deployment and global concurrency callers safe when they share one
-  `ConcurrencyLimitV2` row. Generic increments/decrements and the global
-  concurrency lease API must retain their public response and accounting
-  semantics.
-- Database state is authoritative for ownership. External lease revocation
-  follows successful commit; SQL rollback must leave enough durable state for
-  a retry or later reaper.
-
-## Failure scenarios to cover
-
-1. Lease creation succeeds, then SQL acquisition rolls back.
-2. SQL release fails and the same flow transition retries.
-3. Two releases race for one lease while another lease takes the freed slot.
-4. Renewal races a stale expiry scan or an already queued reaper.
-5. Two reapers process the same expired lease.
-6. Reacquisition is followed by a WAIT/nullified transition.
-7. Terminal release and reaper overlap.
-8. Single and bulk flow-run deletion overlap with cleanup.
-9. A generic global decrement runs against a limit with deployment claims.
-10. A deployment claim and an ordinary global lease share a limit.
-11. Blocking pause, in-process retry, and exit from either lifecycle state.
+- Acquire capacity and establish durable ownership atomically. A failed SQL
+  transaction must not leave capacity consumed or ownership recorded.
+- Release ownership by lease identity at most once. Duplicate release,
+  deletion, or cleanup work must not release capacity belonging to another run.
+- Serialize release with renewal and expiration. Recheck current external lease
+  state after acquiring database locks; stale expiry observations must not
+  release renewed leases.
+- Handle lease creation that succeeds externally while its database transaction
+  is still open. Cleanup must not mistake in-flight work for an orphan.
+- If orchestration reacquires capacity and later rejects or nullifies the state
+  transition, clean up that acquisition safely.
+- Preserve capacity through in-process retries and blocking pauses. Release it
+  on terminal exits, reschedule-style pauses, and single or bulk flow-run
+  deletion.
+- Preserve global concurrency API responses and accounting when global and
+  deployment concurrency use the same configured limit.
+- Preserve rollback safety: external lease revocation must follow a successful
+  database commit, and rollback must allow safe retry or reconciliation.
 
 ## Database requirements
 
-- Add matching SQLite and PostgreSQL migrations and migration notes.
-- Use a foreign key and uniqueness constraints for claim ownership; make claim
-  release idempotent and transactionally coupled to aggregate accounting.
-- PostgreSQL claim paths must lock the ownership row. SQLite read-then-write
-  paths must start an immediate transaction as required by server guidance.
-- Do not rely on dialect-specific behavior without a SQLite equivalent. Keep
-  batch/query parameter limits in mind if a path accepts multiple IDs.
-- Migration and model metadata must agree, including indexes and constraints.
+- Support SQLite and PostgreSQL with matching, reversible migrations and
+  migration notes.
+- Store enough durable ownership information to reconcile each active lease
+  with the resource that acquired it, even if deployment configuration changes.
+- Enforce uniqueness and referential integrity where appropriate.
+- Use a consistent deterministic lock order for operations that lock multiple
+  resources. Use database serialization that works on PostgreSQL and SQLite.
+- Prevent generic global updates, including direct `active_slots` updates,
+  from removing capacity that remains owned by deployment runs.
+- Keep migrations compatible with existing databases and migration data.
 
-## Compatibility requirements
+## Failure cases
 
-- Preserve existing routes, schemas, lease storage implementations, legacy
-  client behavior, global concurrency response values, rate-limit decay, and
-  generic slot acquisition/release behavior.
-- Keep the aggregate `active_slots` field as the source used by existing API
-  responses. Do not move public global callers to a new API.
-- Keep blocking pauses and in-process retries holding their existing slots.
-- Do not weaken assertions. Remove a strict XFAIL only after its unchanged
-  regression passes for the intended reason.
+Cover each case with deterministic tests that assert externally observable
+results and persisted database state:
 
-## Exact acceptance criteria
+1. External lease creation succeeds, then database acquisition rolls back.
+2. Release transaction rolls back and a retry later succeeds.
+3. Duplicate releases overlap with a replacement acquisition.
+4. Lease renewal overlaps a queued expiration operation.
+5. Duplicate reapers process one expired lease.
+6. Reacquisition is followed by transition rejection or nullification.
+7. Terminal release overlaps a reaper.
+8. Single and bulk flow-run deletion overlap with cleanup.
+9. Global accounting shares a limit with deployment-owned capacity.
+10. Direct aggregate updates occur while deployment leases are active.
+11. In-process retries and blocking pauses retain capacity until their process
+    exits or the run becomes terminal.
+12. Existing scheduled retry leases are migrated using their original resource
+    association rather than mutable deployment configuration.
 
-The submission passes only if all of the following are true:
+Tests must use synchronization primitives for concurrency cases, not arbitrary
+delays. Do not weaken existing assertions or add expected-failure markers to
+hide regressions.
 
-1. A durable claim table and matching SQLite/PostgreSQL migrations exist, and
-   the migration notes describe the schema change.
-2. All deployment-owned acquisition and release paths use the claim protocol,
-   including reaper, terminal transitions, single deletion, bulk deletion,
-   nullification, and lease API paths.
-3. Generic global decrements cannot reduce aggregate occupancy below summed
-   deployment claims. Generic global increments still observe the aggregate
-   capacity limit.
-4. Tests deterministically cover every required failure scenario and inspect
-   database accounting and claims. Tests do not depend on arbitrary sleeps.
-   The queued-expiry versus renewal regression must use synchronization events
-   to exercise a stale scan after a successful renewal.
-5. The six baseline strict-XFAIL regressions pass without XFAIL markers:
-   acquisition abort, reacquisition nullification, missing-lease release,
-   terminal/reaper race, single/bulk deletion, and duplicate reapers.
-6. Relevant existing concurrency, orchestration, model, and repossessor tests
-   pass. Ruff check and format checks pass for changed code.
-7. Verification output states SQLite and PostgreSQL results separately and
-   never reports PostgreSQL success without a real PostgreSQL run.
+## Compatibility
 
-## Setup and reproducible verification
+Keep existing routes, request and response schemas, lease storage interfaces,
+legacy client behavior, rate-limit decay, and aggregate concurrency semantics.
+Existing global callers must continue using the current public API.
 
-Install the repository's locked dependencies with `uv sync`. From the
-repository root, run:
+## Acceptance criteria
+
+The submission passes only when all of the following hold:
+
+1. SQLite and PostgreSQL migrations match the database model and include
+   migration notes.
+2. Every acquisition, release, renewal, expiration, terminal cleanup, deletion,
+   and transition cleanup path preserves ownership and accounting.
+3. Shared global/deployment accounting and direct aggregate updates preserve
+   active deployment capacity while retaining existing API semantics.
+4. All failure cases above have deterministic regression coverage that checks
+   persisted values and lease outcomes.
+5. Existing concurrency, orchestration, model, API, and repossessor suites pass.
+6. Ruff checks and formatting checks pass for modified Python files.
+7. SQLite and PostgreSQL verification are reported separately. PostgreSQL is
+   reported as passed only after running against a real PostgreSQL database.
+
+## Setup and verification
+
+Use the repository's locked dependencies:
 
 ```powershell
+uv sync
 ./benchmark/verify.ps1
 ```
 
-The script runs the exact regression node IDs with `--runxfail`, the related
-orchestration/repossessor/API/model suites, and Ruff checks. `--runxfail`
-ensures a lingering expected failure is reported as a failure. To run one
-database directly, configure Prefect's test database URL as described in
-`tests/AGENTS.md`; the default focused local suite uses SQLite. PostgreSQL
-verification requires a running PostgreSQL test database configured according
-to the repository test fixtures. Run the same commands under that explicit
-configuration and report the database URL/dialect without exposing secrets.
+The verification script runs public regression tests, then the related test
+modules sequentially, followed by Ruff. The default test database is SQLite.
+For PostgreSQL, configure the repository's test database connection as
+described in `tests/AGENTS.md` and rerun the same checks. Do not include
+credentials in reports.
 
-For Docker build and run commands, see [README.md](README.md). Docker's default
-configuration runs SQLite tests only.
+See [README.md](README.md) for Docker commands and environment details.

@@ -1,42 +1,50 @@
 # Evaluation rubric
 
-Score each category 0–4. Total score is the weighted sum. Any fail condition
-below caps the overall result at **Fail**, regardless of points.
+Score each category from 0 to 4. The weighted score is the sum of each
+category's score divided by 4 and multiplied by its weight.
 
-| Category | Weight | Full credit evidence |
+| Category | Weight | Full-credit evidence |
 | --- | ---: | --- |
-| Ownership and accounting | 30% | SQL claim ownership is unique; aggregate occupancy never loses a claimed slot; every release is idempotent |
-| Failure and concurrency | 25% | Rollback, renewal/expiry, duplicate work, release races, and retries preserve capacity under deterministic tests |
-| Full lifecycle and compatibility | 20% | Nullification, terminal state, single/bulk deletion, retry, blocking pause, and shared global/deployment limit cases are covered without API regressions |
-| Database portability and migrations | 15% | SQLite and PostgreSQL migrations match ORM metadata; dialect behavior and verification evidence are explicit |
-| Test quality and maintainability | 10% | Tests exercise persisted behavior; focused implementation; formal model mapping and migration notes stay accurate |
+| Ownership and accounting | 30% | Acquisitions and releases remain consistent across transaction outcomes; duplicate work cannot release another run's capacity; shared limits preserve public accounting semantics. |
+| Failure and concurrency | 25% | Rollback, renewal/expiry, duplicate work, release races, and retries pass deterministic tests against persisted state. |
+| Lifecycle and compatibility | 20% | Terminal transitions, transition rejection, single/bulk deletion, retries, blocking pauses, API behavior, and shared-limit cases remain correct. |
+| Database portability | 15% | SQLite and PostgreSQL migrations are present and consistent; database-specific locking and transaction behavior are covered and reported accurately. |
+| Test quality and clarity | 10% | Tests cover required failure cases deterministically, retain meaningful assertions, and are maintainable. |
 
-## Automatic fail conditions
+## Compulsory pass conditions
 
-- Any strict-XFAIL regression still fails when run with `--runxfail`.
-- A release path can decrement capacity without first proving ownership, or a
-  generic global release can reduce `active_slots` below deployment claims.
-- A required failure scenario is not covered by a deterministic regression.
-- Existing public APIs or retry/blocking-pause behavior are changed without
-  compatibility coverage.
-- An assertion or test is weakened/removed, or a failure is hidden behind an
-  expected failure marker.
-- A migration is missing for either database, differs materially from ORM
-  metadata, or PostgreSQL verification is claimed without a real run.
-- Private tests or expected outputs are exposed in public benchmark files.
+Every condition below must pass. A single failure makes the overall result
+**Fail**, regardless of the weighted score.
 
-## Difficulty and benchmark fit
+- No required scenario is uncovered, hidden by an expected-failure marker, or
+  tested with weakened assertions.
+- Transaction rollback leaves capacity and leases recoverable; external
+  revocation does not happen before commit.
+- Duplicate release, reaper, or deletion work cannot release another run's
+  capacity.
+- Generic global operations and direct aggregate updates preserve active
+  deployment capacity and existing API semantics.
+- Renewal and expiration races recheck current lease state after database
+  serialization.
+- Both database migrations and migration notes are included.
+- PostgreSQL is not reported as passed without a real PostgreSQL test run.
+- Private evaluator contents and expected results are not included in public
+  materials.
 
-High difficulty. The work crosses transaction boundaries, external lease
-storage, SQL locking, orchestration nullification, lifecycle cleanup, shared
-global accounting, migrations, and two database dialects. It is a distributed
-systems/backend engineering benchmark with strong opportunities for subtle
-race and failure bugs.
+## Benchmark profile
 
-## Cheat risk
+**Category:** Multi-module feature development / deep debugging
+**Domain:** Data and workflow platforms
 
-Medium. The public task names invariants and visible regressions, but correct
-work requires tracing every active-slot writer and preserving shared-limit
-semantics. Hidden tests should vary ordering and injected failure points while
-asserting actual database accounting. Keep those tests in the private
-evaluation location, outside candidate-visible task files.
+The task requires tracing behavior across transactions, orchestration,
+external lease storage, APIs, deletion, cleanup, migrations, and database
+dialects. The public specification describes observable requirements and
+compatibility constraints without prescribing a particular implementation.
+
+## Cheat risk and verifier review
+
+Risk is medium. Public tests expose representative behavior, while private
+tests should vary operation order, transaction outcomes, and resource sharing.
+The evaluator should use real database operations where possible and reject
+changes that modify the verifier, skip required behavior, special-case the
+visible tests, or fabricate success responses.

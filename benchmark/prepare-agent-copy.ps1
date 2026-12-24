@@ -1,5 +1,5 @@
 param(
-    [string]$Destination = 'D:\Projects\prefect-benchmark-agent'
+    [string]$Destination = 'D:\Projects\prefect-agent-starting'
 )
 
 $ErrorActionPreference = 'Stop'
@@ -11,13 +11,32 @@ if (Test-Path -LiteralPath $ResolvedDestination) {
     throw "Destination already exists: $ResolvedDestination"
 }
 if ($ResolvedDestination -eq $Repository) {
-    throw 'Agent copy destination must be separate from the reference checkout.'
+    throw 'Candidate worktree must be separate from the reference checkout.'
 }
 
-git clone --no-hardlinks $Repository $ResolvedDestination
+git -C $Repository worktree add --detach $ResolvedDestination $Baseline
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-git -C $ResolvedDestination checkout --detach $Baseline
-if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+$BenchmarkDirectory = Join-Path $ResolvedDestination 'benchmark'
+New-Item -ItemType Directory -Path $BenchmarkDirectory | Out-Null
+Copy-Item -LiteralPath @(
+    (Join-Path $PSScriptRoot 'TASK.md'),
+    (Join-Path $PSScriptRoot 'README.md'),
+    (Join-Path $PSScriptRoot 'RUBRIC.md'),
+    (Join-Path $PSScriptRoot 'Dockerfile'),
+    (Join-Path $PSScriptRoot 'verify.ps1')
+) -Destination $BenchmarkDirectory
 
-git -C $ResolvedDestination status --short --branch
+$ActualBaseline = (git -C $ResolvedDestination rev-parse HEAD).Trim()
+if ($ActualBaseline -ne $Baseline) {
+    throw "Candidate worktree is at $ActualBaseline; expected $Baseline"
+}
+
+git -C $ResolvedDestination diff --exit-code $Baseline -- src tests
+if ($LASTEXITCODE -ne 0) {
+    throw 'Candidate source differs from the pinned baseline.'
+}
+
+Write-Output "Candidate worktree: $ResolvedDestination"
+Write-Output "Baseline commit: $ActualBaseline"
+git -C $ResolvedDestination status --short

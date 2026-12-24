@@ -17,8 +17,8 @@
 - Pinned task baseline: `07bc6a2475faab33cf21a4a7b02629baba45b300`.
 - Reference checkpoint: `72e6f3191c07fd9101c4953bcdf8eb8c0e6e710b`.
 - The reference source diff from baseline contains 684 added and 64 removed
-  lines across 12 files under `src/`. Benchmark preparation edits after the
-  checkpoint are uncommitted and are not part of that reference source diff.
+  lines across 12 files under `src/`. Public benchmark preparation is recorded
+  in the local handover commit and is separate from the reference source diff.
 
 ## Verification evidence
 

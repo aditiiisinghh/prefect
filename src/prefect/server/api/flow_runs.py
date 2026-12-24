@@ -652,7 +652,9 @@ async def delete_flow_run(
     """
     Delete a flow run by id.
     """
-    async with db.session_context(begin_transaction=True) as session:
+    async with db.session_context(
+        begin_transaction=True, with_for_update=True
+    ) as session:
         result = await models.flow_runs.delete_flow_run(
             session=session, flow_run_id=flow_run_id
         )
@@ -703,7 +705,9 @@ async def bulk_delete_flow_runs(
 
     Returns the IDs of flow runs that were deleted.
     """
-    async with db.session_context(begin_transaction=True) as session:
+    async with db.session_context(
+        begin_transaction=True, with_for_update=True
+    ) as session:
         # Query matching flow runs
         db_flow_runs = await models.flow_runs.read_flow_runs(
             session=session,

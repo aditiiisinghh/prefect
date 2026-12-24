@@ -6,6 +6,7 @@ import pytest
 from docket import Docket
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from prefect.server import models
 from prefect.server.concurrency.lease_storage import ConcurrencyLimitLeaseMetadata
 from prefect.server.concurrency.lease_storage.memory import (
     ConcurrencyLeaseStorage,
@@ -22,13 +23,8 @@ from prefect.server.services.repossessor import (
     monitor_expired_leases,
     revoke_expired_lease,
 )
-from prefect.server.utilities.leasing import ResourceLease
 
 pytestmark = pytest.mark.clear_db
-
-
-class ExpectedDuplicateLeaseReaperRace(AssertionError):
-    """Duplicate reapers consumed replacement capacity."""
 
 
 class TestRevokeExpiredLease:
@@ -86,7 +82,9 @@ class TestRevokeExpiredLease:
         assert len(lease_storage.leases) == 0
 
         # Verify the slots were decremented
-        limits = await bulk_read_concurrency_limits(session, [concurrency_limit.name])
+        concurrency_limit_name = concurrency_limit.name
+        session.expire_all()
+        limits = await bulk_read_concurrency_limits(session, [concurrency_limit_name])
         assert len(limits) == 1
         assert limits[0].active_slots == 0
 
@@ -117,11 +115,6 @@ class TestRevokeExpiredLease:
         assert lease_after_reap is not None
         assert concurrency_limit.active_slots == 1
 
-    @pytest.mark.xfail(
-        strict=True,
-        raises=ExpectedDuplicateLeaseReaperRace,
-        reason="Duplicate queued reapers can decrement replacement capacity",
-    )
     async def test_duplicate_reapers_preserve_replacement_capacity(
         self,
         lease_storage: ConcurrencyLeaseStorage,
@@ -135,72 +128,199 @@ class TestRevokeExpiredLease:
         expired_lease = await lease_storage.create_lease(
             resource_ids=[concurrency_limit.id],
             ttl=timedelta(seconds=-1),
-            metadata=ConcurrencyLimitLeaseMetadata(slots=1),
+            metadata=ConcurrencyLimitLeaseMetadata(slots=1, deployment_claim=True),
         )
+        await models.concurrency_limits_v2.create_deployment_concurrency_claim(
+            session=session,
+            lease_id=expired_lease.id,
+            concurrency_limit_id=concurrency_limit.id,
+            slots=1,
+        )
+        await session.commit()
 
-        original_read_lease = lease_storage.read_lease
-        first_read = asyncio.Event()
-        both_read = asyncio.Event()
-        release_second = asyncio.Event()
-        read_count = 0
-
-        async def read_lease(
-            lease_id: UUID,
-        ) -> ResourceLease[ConcurrencyLimitLeaseMetadata] | None:
-            nonlocal read_count
-            lease = await original_read_lease(lease_id)
-            read_count += 1
-            read_number = read_count
-            if read_number == 1:
-                first_read.set()
-            else:
-                both_read.set()
-            await both_read.wait()
-            if read_number == 2:
-                await release_second.wait()
-            return lease
-
-        monkeypatch.setattr(lease_storage, "read_lease", read_lease)
         db = provide_database_interface()
-
-        first_reaper = asyncio.create_task(
-            revoke_expired_lease(
-                expired_lease.id,
-                db=db,
-                lease_storage=lease_storage,
-            )
+        both_reapers_ready = asyncio.Event()
+        allow_reapers_to_release = asyncio.Event()
+        original_expire = (
+            models.concurrency_limits_v2.expire_deployment_concurrency_claim
         )
-        second_reaper: asyncio.Task[None] | None = None
-        try:
-            await asyncio.wait_for(first_read.wait(), timeout=5)
-            second_reaper = asyncio.create_task(
+        waiting_reapers = 0
+
+        async def synchronized_expire(*args, **kwargs):
+            nonlocal waiting_reapers
+            waiting_reapers += 1
+            if waiting_reapers == 2:
+                both_reapers_ready.set()
+            await allow_reapers_to_release.wait()
+            return await original_expire(*args, **kwargs)
+
+        # The service imported this function directly, so patch its reference.
+        monkeypatch.setattr(
+            "prefect.server.services.repossessor.expire_deployment_concurrency_claim",
+            synchronized_expire,
+        )
+        reapers = [
+            asyncio.create_task(
                 revoke_expired_lease(
-                    expired_lease.id,
-                    db=db,
-                    lease_storage=lease_storage,
+                    expired_lease.id, db=db, lease_storage=lease_storage
                 )
             )
-
-            await asyncio.wait_for(first_reaper, timeout=5)
-            await bulk_increment_active_slots(session, [concurrency_limit.id], 1)
-            await session.commit()
-            replacement_lease = await lease_storage.create_lease(
-                resource_ids=[concurrency_limit.id],
-                ttl=timedelta(minutes=5),
-                metadata=ConcurrencyLimitLeaseMetadata(slots=1),
-            )
+            for _ in range(2)
+        ]
+        try:
+            await asyncio.wait_for(both_reapers_ready.wait(), timeout=5)
         finally:
-            release_second.set()
-            if second_reaper is not None:
-                await asyncio.wait_for(second_reaper, timeout=5)
-            if not first_reaper.done():
-                first_reaper.cancel()
-            await asyncio.gather(first_reaper, return_exceptions=True)
+            allow_reapers_to_release.set()
+        await asyncio.gather(*reapers)
 
-        limits = await bulk_read_concurrency_limits(session, [concurrency_limit.name])
-        replacement = await original_read_lease(replacement_lease.id)
-        if replacement is None or limits[0].active_slots != 1:
-            raise ExpectedDuplicateLeaseReaperRace
+        replacement_acquired = await bulk_increment_active_slots(
+            session, [concurrency_limit.id], 1
+        )
+        assert replacement_acquired
+        await session.commit()
+        replacement_lease = await lease_storage.create_lease(
+            resource_ids=[concurrency_limit.id],
+            ttl=timedelta(minutes=5),
+            metadata=ConcurrencyLimitLeaseMetadata(slots=1, deployment_claim=True),
+        )
+        await models.concurrency_limits_v2.create_deployment_concurrency_claim(
+            session=session,
+            lease_id=replacement_lease.id,
+            concurrency_limit_id=concurrency_limit.id,
+            slots=1,
+        )
+        await session.commit()
+
+        await revoke_expired_lease(
+            expired_lease.id,
+            db=db,
+            lease_storage=lease_storage,
+        )
+
+        await session.refresh(concurrency_limit)
+        assert concurrency_limit.active_slots == 1
+        assert await lease_storage.read_lease(replacement_lease.id) is not None
+
+    async def test_renewal_wins_against_queued_expiry_release(
+        self,
+        lease_storage: ConcurrencyLeaseStorage,
+        concurrency_limit: orm_models.ConcurrencyLimitV2,
+        session: AsyncSession,
+        monkeypatch: pytest.MonkeyPatch,
+    ):
+        assert await bulk_increment_active_slots(session, [concurrency_limit.id], 1)
+        lease = await lease_storage.create_lease(
+            resource_ids=[concurrency_limit.id],
+            ttl=timedelta(seconds=-1),
+            metadata=ConcurrencyLimitLeaseMetadata(slots=1, deployment_claim=True),
+        )
+        await models.concurrency_limits_v2.create_deployment_concurrency_claim(
+            session=session,
+            lease_id=lease.id,
+            concurrency_limit_id=concurrency_limit.id,
+            slots=1,
+        )
+        await session.commit()
+
+        reaper_waiting_for_limit_lock = asyncio.Event()
+        resume_reaper_lock = asyncio.Event()
+        original_lock_rows = models.concurrency_limits_v2._lock_concurrency_limit_rows
+
+        async def pause_before_limit_lock(db, reaper_session, limit_ids):
+            reaper_waiting_for_limit_lock.set()
+            await resume_reaper_lock.wait()
+            await original_lock_rows(db, reaper_session, limit_ids)
+
+        monkeypatch.setattr(
+            models.concurrency_limits_v2,
+            "_lock_concurrency_limit_rows",
+            pause_before_limit_lock,
+        )
+        db = provide_database_interface()
+
+        reaper_task = asyncio.create_task(
+            revoke_expired_lease(lease.id, db=db, lease_storage=lease_storage)
+        )
+        try:
+            await asyncio.wait_for(reaper_waiting_for_limit_lock.wait(), timeout=5)
+            # Renewal happens while the reaper has captured the expired lease
+            # and is paused at its SQL lock acquisition boundary.
+            assert await lease_storage.renew_lease(lease.id, timedelta(minutes=5))
+        finally:
+            resume_reaper_lock.set()
+
+        await asyncio.wait_for(reaper_task, timeout=5)
+        current_lease = await lease_storage.read_lease(lease.id)
+        await session.refresh(concurrency_limit)
+        assert current_lease is not None
+        assert concurrency_limit.active_slots == 1
+
+    async def test_reaper_waits_for_uncommitted_claim_insert(
+        self,
+        lease_storage: ConcurrencyLeaseStorage,
+        concurrency_limit: orm_models.ConcurrencyLimitV2,
+        session: AsyncSession,
+    ):
+        """The limit row lock serializes reaping with acquisition on PostgreSQL."""
+        await session.commit()
+        db = provide_database_interface()
+        lease_created = asyncio.Event()
+        allow_claim_insert = asyncio.Event()
+
+        async def acquire_and_insert_claim() -> UUID:
+            async with db.session_context(
+                begin_transaction=True, with_for_update=True
+            ) as acquisition_session:
+                assert await bulk_increment_active_slots(
+                    acquisition_session, [concurrency_limit.id], 1
+                )
+                lease = await lease_storage.create_lease(
+                    [concurrency_limit.id],
+                    timedelta(seconds=-1),
+                    ConcurrencyLimitLeaseMetadata(slots=1, deployment_claim=True),
+                )
+                lease_created.set()
+                await allow_claim_insert.wait()
+                await models.concurrency_limits_v2.create_deployment_concurrency_claim(
+                    session=acquisition_session,
+                    lease_id=lease.id,
+                    concurrency_limit_id=concurrency_limit.id,
+                    slots=1,
+                )
+                return lease.id
+
+        acquisition = asyncio.create_task(acquire_and_insert_claim())
+        await asyncio.wait_for(lease_created.wait(), timeout=5)
+        # Starting the reaper while the slot update is uncommitted exercises the
+        # exact interval in which PostgreSQL cannot see the claim row yet.
+        reaper_started = asyncio.Event()
+        original_read = lease_storage.read_lease
+
+        async def signal_reaper_read(lease_id):
+            current = await original_read(lease_id)
+            reaper_started.set()
+            return current
+
+        # Signal only the reaper's first external read; acquisition has already
+        # finished its lease creation by this point.
+        lease_storage.read_lease = signal_reaper_read
+        try:
+            lease = await original_read(next(iter(lease_storage.leases)))
+            assert lease is not None
+            reaper = asyncio.create_task(
+                revoke_expired_lease(lease.id, db=db, lease_storage=lease_storage)
+            )
+            await asyncio.wait_for(reaper_started.wait(), timeout=5)
+            allow_claim_insert.set()
+            lease_id = await asyncio.wait_for(acquisition, timeout=5)
+            await asyncio.wait_for(reaper, timeout=5)
+        finally:
+            allow_claim_insert.set()
+            lease_storage.read_lease = original_read
+
+        await session.refresh(concurrency_limit)
+        assert concurrency_limit.active_slots == 0
+        assert await lease_storage.read_lease(lease_id) is None
 
     async def test_revoke_expired_lease_missing_lease(
         self, lease_storage, concurrency_limit

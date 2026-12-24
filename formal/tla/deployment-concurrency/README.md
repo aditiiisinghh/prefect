@@ -1,10 +1,9 @@
 # Deployment concurrency TLA+ model
 
 This bounded safety model asks whether cleanup can revoke a renewed lease or
-decrement another run's capacity. Its unimplemented target makes a durable SQL
-claim the sole decrement authority, updates claim and accounting atomically,
-and rechecks the current deadline before expiry release. TLC checks that
-protocol, including duplicate reaper delivery and PENDING reacquisition, not
+decrement another run's capacity. Its target models durable SQL claims as the
+decrement authority, atomically updates claims and accounting, and rechecks the
+current deadline before expiry release. TLC checks that bounded protocol, not
 the Python implementation.
 
 Owner: Prefect server orchestration maintainers.
@@ -53,15 +52,20 @@ scope.
 fixed for one modeled behavior. The target assumes a dedicated, unshared limit
 whose occupied slots all have modeled claims. It excludes limit-definition
 changes, `global_concurrency_limit_id` reassignment, and public v2 API writes to
-that limit's `active_slots` through direct updates or leased and unleased
+that limit's `active_slots` through direct updates and leased or unleased
 increments and decrements. Production does not enforce this isolation:
 deployments can share a global limit, and public v2 callers can mutate it.
 
-Implementing the target therefore requires routing every slot writer for a
-claim-managed limit through the same claim authority, or isolating deployment
-accounting from shared global-limit accounting. Dynamic limit changes need a
-separate model; lowering a live limit may leave occupancy above the new limit
-until holders release.
+The implementation uses a compatibility boundary: `active_slots` remains the
+public aggregate, while SQL deployment claims identify the deployment-owned
+portion. Generic global decrements are bounded by summed claim slots;
+deployment release deletes its claim and decrements the aggregate in one SQL
+transaction. This prevents a global release from consuming a deployment claim
+without changing public API shapes. The current TLA+ target still abstracts a
+dedicated limit and therefore does not validate this shared-accounting
+extension; deterministic database regressions cover the extension. Dynamic
+limit changes need a separate model; lowering a live limit can leave occupancy
+above the new limit until holders release.
 
 ## Run locally
 
@@ -100,15 +104,16 @@ The generic concurrency-limit helper mappings cover only calls from the listed
 deployment protocol paths; public v2 slot API calls are excluded above.
 
 `ClaimAcquire`, `ClaimReacquire`, `ClaimExpiryRelease`, `DiscardStaleExpiry`,
-`ClaimTerminalRelease`, and `ClaimTerminalNoop` are an unimplemented
-claim-module contract, not aliases for today's split paths. In the target,
+`ClaimTerminalRelease`, and `ClaimTerminalNoop` describe the claim-authority
+implementation, mapped to the SQL ownership table and accounting helpers. In
+the target,
 `Renew`/`Expire`/`ScanExpired` use its SQL deadline and queued-work hint;
 `CommitRunning` and `CancelAfterLostLease` project through
 `ValidateDeploymentConcurrencyAtRunning`; `ClaimReacquire` models that rule's
 accepted PENDING reacquisition branch, covered by
 `tests/server/orchestration/test_validate_deployment_concurrency_at_running.py::TestValidateDeploymentConcurrencyAtRunning::test_reacquires_slot_after_lease_expiry`.
 A later rule's nullification must leave no claim and refines to stuttering; the
-split-path failure is covered by
+regression is covered by
 `tests/server/orchestration/test_validate_deployment_concurrency_at_running.py::TestValidateDeploymentConcurrencyAtRunning::test_full_policy_wait_after_reacquisition_releases_capacity`.
 `CancelStaleReap` and
 `SkipFallbackRelease` are the proposed safe branches. `ClaimTerminalRelease`
@@ -148,8 +153,9 @@ and keeps its existing release mapping. The mapping is covered by
 `runState` is the concurrency-relevant phase rather than a one-to-one flow-run
 state projection; `stateLease` and `dbSlots` correspond to
 `deployment_concurrency_lease_id` and `ConcurrencyLimitV2.active_slots`. The
-claim and lease ownership/lifecycle fields are proposed SQL state in the target;
-split-path models use ghost slot attribution around an external lease record.
+claim and lease ownership/lifecycle fields map to SQL claim rows and external
+lease records; split-path models use ghost slot attribution around an external
+lease record.
 Reaper phases and scan epochs track two independent work items per lease;
 transaction and `bad*` fields expose in-flight or counterexample state.
 
@@ -163,16 +169,14 @@ transaction and `bad*` fields expose in-flight or counterexample state.
 | acquisition abort | `tests/server/orchestration/test_core_policy.py::TestFlowConcurrencyLimits::test_acquisition_abort_reaper_preserves_replacement_slot` |
 | PENDING reacquisition nullification | `tests/server/orchestration/test_validate_deployment_concurrency_at_running.py::TestValidateDeploymentConcurrencyAtRunning::test_full_policy_wait_after_reacquisition_releases_capacity` |
 
-The stale expiry-scan regression passes: the repossessor rechecks the lease
-expiration before releasing capacity, and memory storage updates that expiration
-on renewal. This covers renewal completed before the reaper reads the lease;
-renewal during its subsequent database work still races with revocation.
+The stale expiry-scan regression passes: the repossessor rechecks the current
+lease expiration while holding the SQL claim lock, and claim-aware renewal uses
+the same lock. Memory storage updates the expiration on renewal.
 
-The remaining regressions are strict `xfail` tests while claim authority is
-absent. Implementing the target requires removing those marks and passing the
-same boundary assertions; lower-level replacements are insufficient. The model
-still applies: index synchronization does not combine external lease storage
-with SQL accounting, and the target claim protocol remains unimplemented.
+The mapped regressions now run without strict `xfail` markers. The model still
+does not cover the shared global/deployment accounting extension described
+above; that extension is protected by database regressions. The model also
+does not prove the Python implementation.
 
 Review the model when deployment or global concurrency changes admission,
 renewal, expiry scanning, terminal release, flow-run deletion, lease

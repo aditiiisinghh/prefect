@@ -355,11 +355,6 @@ class TestValidateDeploymentConcurrencyAtRunning:
         assert limit is not None
         assert limit.active_slots == 1, "Only Flow2 should have an active slot"
 
-    @pytest.mark.xfail(
-        strict=True,
-        raises=ExpectedDeploymentConcurrencyReacquisitionLeak,
-        reason="A later WAIT leaves the reacquired lease and slot orphaned",
-    )
     async def test_full_policy_wait_after_reacquisition_releases_capacity(
         self,
         session: AsyncSession,
@@ -384,8 +379,15 @@ class TestValidateDeploymentConcurrencyAtRunning:
         old_lease = await lease_storage.create_lease(
             resource_ids=[limit_id],
             ttl=datetime.timedelta(seconds=-1),
-            metadata=ConcurrencyLimitLeaseMetadata(slots=1),
+            metadata=ConcurrencyLimitLeaseMetadata(slots=1, deployment_claim=True),
         )
+        await models.concurrency_limits_v2.create_deployment_concurrency_claim(
+            session=session,
+            lease_id=old_lease.id,
+            concurrency_limit_id=limit_id,
+            slots=1,
+        )
+        await session.commit()
         await revoke_expired_lease(
             old_lease.id,
             db=provide_database_interface(),
@@ -459,11 +461,6 @@ class TestValidateDeploymentConcurrencyAtRunning:
         )
         raise ExpectedDeploymentConcurrencyReacquisitionLeak
 
-    @pytest.mark.xfail(
-        strict=True,
-        raises=ExpectedDeploymentConcurrencyReleaseRace,
-        reason="Missing-lease fallback can decrement a replacement lease's slot",
-    )
     async def test_full_policy_missing_lease_release_preserves_replacement_slot(
         self,
         session: AsyncSession,
@@ -488,8 +485,15 @@ class TestValidateDeploymentConcurrencyAtRunning:
         old_lease = await lease_storage.create_lease(
             resource_ids=[limit_id],
             ttl=datetime.timedelta(seconds=-1),
-            metadata=ConcurrencyLimitLeaseMetadata(slots=1),
+            metadata=ConcurrencyLimitLeaseMetadata(slots=1, deployment_claim=True),
         )
+        await models.concurrency_limits_v2.create_deployment_concurrency_claim(
+            session=session,
+            lease_id=old_lease.id,
+            concurrency_limit_id=limit_id,
+            slots=1,
+        )
+        await session.commit()
         await revoke_expired_lease(
             old_lease.id,
             db=provide_database_interface(),
@@ -508,8 +512,15 @@ class TestValidateDeploymentConcurrencyAtRunning:
         replacement_lease = await lease_storage.create_lease(
             resource_ids=[limit_id],
             ttl=datetime.timedelta(minutes=5),
-            metadata=ConcurrencyLimitLeaseMetadata(slots=1),
+            metadata=ConcurrencyLimitLeaseMetadata(slots=1, deployment_claim=True),
         )
+        await models.concurrency_limits_v2.create_deployment_concurrency_claim(
+            session=session,
+            lease_id=replacement_lease.id,
+            concurrency_limit_id=limit_id,
+            slots=1,
+        )
+        await session.commit()
 
         running_transition = (states.StateType.PENDING, states.StateType.RUNNING)
         ctx = await initialize_orchestration(
@@ -542,11 +553,6 @@ class TestValidateDeploymentConcurrencyAtRunning:
         if limit.active_slots != 1:
             raise ExpectedDeploymentConcurrencyReleaseRace
 
-    @pytest.mark.xfail(
-        strict=True,
-        raises=ExpectedDeploymentConcurrencyReleaseRace,
-        reason="Terminal release and the reaper can decrement the same lease twice",
-    )
     async def test_terminal_release_racing_reaper_preserves_replacement_slot(
         self,
         session: AsyncSession,
@@ -572,25 +578,36 @@ class TestValidateDeploymentConcurrencyAtRunning:
         old_lease = await lease_storage.create_lease(
             resource_ids=[limit_id],
             ttl=datetime.timedelta(seconds=-1),
-            metadata=ConcurrencyLimitLeaseMetadata(slots=1),
+            metadata=ConcurrencyLimitLeaseMetadata(slots=1, deployment_claim=True),
         )
+        await models.concurrency_limits_v2.create_deployment_concurrency_claim(
+            session=session,
+            lease_id=old_lease.id,
+            concurrency_limit_id=limit_id,
+            slots=1,
+        )
+        await session.commit()
 
-        original_read_lease = lease_storage.read_lease
-        terminal_read_complete = asyncio.Event()
+        original_lock_rows = models.concurrency_limits_v2._lock_concurrency_limit_rows
+        terminal_limit_locked = asyncio.Event()
+        reaper_lock_requested = asyncio.Event()
         resume_terminal_release = asyncio.Event()
-        pause_next_read = True
 
-        async def read_lease_with_terminal_barrier(lease_id: UUID):
-            nonlocal pause_next_read
-            lease = await original_read_lease(lease_id)
-            if lease_id == old_lease.id and pause_next_read:
-                pause_next_read = False
-                terminal_read_complete.set()
+        async def coordinated_limit_lock(db, lock_session, limit_ids):
+            task_name = asyncio.current_task().get_name()
+            if task_name == "terminal-release":
+                await original_lock_rows(db, lock_session, limit_ids)
+                terminal_limit_locked.set()
                 await resume_terminal_release.wait()
-            return lease
+                return
+            if task_name == "expired-reaper":
+                reaper_lock_requested.set()
+            await original_lock_rows(db, lock_session, limit_ids)
 
         monkeypatch.setattr(
-            lease_storage, "read_lease", read_lease_with_terminal_barrier
+            models.concurrency_limits_v2,
+            "_lock_concurrency_limit_rows",
+            coordinated_limit_lock,
         )
 
         db = provide_database_interface()
@@ -626,38 +643,53 @@ class TestValidateDeploymentConcurrencyAtRunning:
                 await terminal_session.commit()
                 return ctx.response_status
 
-        terminal_transition = asyncio.create_task(run_terminal_transition())
+        terminal_transition = asyncio.create_task(
+            run_terminal_transition(), name="terminal-release"
+        )
         replacement_lease = None
         terminal_status = None
+        reaper_task = None
         try:
-            await asyncio.wait_for(terminal_read_complete.wait(), timeout=5)
-
-            await revoke_expired_lease(
-                old_lease.id,
-                db=db,
-                lease_storage=lease_storage,
+            await asyncio.wait_for(terminal_limit_locked.wait(), timeout=5)
+            reaper_task = asyncio.create_task(
+                revoke_expired_lease(
+                    old_lease.id,
+                    db=db,
+                    lease_storage=lease_storage,
+                ),
+                name="expired-reaper",
             )
-
-            async with db.session_context(
-                begin_transaction=True
-            ) as replacement_session:
-                replacement_acquired = (
-                    await models.concurrency_limits_v2.bulk_increment_active_slots(
-                        session=replacement_session,
-                        concurrency_limit_ids=[limit_id],
-                        slots=1,
-                    )
-                )
-                assert replacement_acquired
-
-            replacement_lease = await lease_storage.create_lease(
-                resource_ids=[limit_id],
-                ttl=datetime.timedelta(minutes=5),
-                metadata=ConcurrencyLimitLeaseMetadata(slots=1),
-            )
+            await asyncio.wait_for(reaper_lock_requested.wait(), timeout=5)
+            # The terminal transaction has acquired the limit row first. The
+            # reaper now requests that same row before either can lock the
+            # claim, covering the former claim/limit inversion deterministically.
         finally:
             resume_terminal_release.set()
             terminal_status = await asyncio.wait_for(terminal_transition, timeout=5)
+        assert reaper_task is not None
+        await asyncio.wait_for(reaper_task, timeout=5)
+
+        async with db.session_context(begin_transaction=True) as replacement_session:
+            replacement_acquired = (
+                await models.concurrency_limits_v2.bulk_increment_active_slots(
+                    session=replacement_session,
+                    concurrency_limit_ids=[limit_id],
+                    slots=1,
+                )
+            )
+            assert replacement_acquired
+        replacement_lease = await lease_storage.create_lease(
+            resource_ids=[limit_id],
+            ttl=datetime.timedelta(minutes=5),
+            metadata=ConcurrencyLimitLeaseMetadata(slots=1, deployment_claim=True),
+        )
+        await models.concurrency_limits_v2.create_deployment_concurrency_claim(
+            session=session,
+            lease_id=replacement_lease.id,
+            concurrency_limit_id=limit_id,
+            slots=1,
+        )
+        await session.commit()
 
         assert terminal_status == SetStateStatus.ACCEPT
         assert replacement_lease is not None
@@ -672,11 +704,6 @@ class TestValidateDeploymentConcurrencyAtRunning:
             if limit.active_slots != 1:
                 raise ExpectedDeploymentConcurrencyReleaseRace
 
-    @pytest.mark.xfail(
-        strict=True,
-        raises=ExpectedDeploymentConcurrencyReleaseRace,
-        reason="Flow-run deletion leaves its lease able to decrement replacement capacity",
-    )
     @pytest.mark.parametrize("delete_many", [False, True], ids=["single", "bulk"])
     async def test_flow_run_deletion_reaper_preserves_replacement_slot(
         self,
@@ -701,7 +728,13 @@ class TestValidateDeploymentConcurrencyAtRunning:
         old_lease = await lease_storage.create_lease(
             resource_ids=[limit_id],
             ttl=datetime.timedelta(seconds=-1),
-            metadata=ConcurrencyLimitLeaseMetadata(slots=1),
+            metadata=ConcurrencyLimitLeaseMetadata(slots=1, deployment_claim=True),
+        )
+        await models.concurrency_limits_v2.create_deployment_concurrency_claim(
+            session=session,
+            lease_id=old_lease.id,
+            concurrency_limit_id=limit_id,
+            slots=1,
         )
         flow_run = await models.flow_runs.create_flow_run(
             session=session,
@@ -742,8 +775,15 @@ class TestValidateDeploymentConcurrencyAtRunning:
         replacement_lease = await lease_storage.create_lease(
             resource_ids=[limit_id],
             ttl=datetime.timedelta(minutes=5),
-            metadata=ConcurrencyLimitLeaseMetadata(slots=1),
+            metadata=ConcurrencyLimitLeaseMetadata(slots=1, deployment_claim=True),
         )
+        await models.concurrency_limits_v2.create_deployment_concurrency_claim(
+            session=session,
+            lease_id=replacement_lease.id,
+            concurrency_limit_id=limit_id,
+            slots=1,
+        )
+        await session.commit()
 
         await revoke_expired_lease(
             old_lease.id,

@@ -133,6 +133,7 @@ async def assert_deployment_concurrency_limit(
     assert limit.limit == expected_limit, (
         f"Expected concurrency limit {expected_limit}, but got {limit.limit}"
     )
+    await session.refresh(limit)
     assert limit.active_slots == expected_active_slots, (
         f"Expected {expected_active_slots} active slots, but got {limit.active_slots}"
     )
@@ -4395,6 +4396,7 @@ class TestFlowConcurrencyLimits:
                     ReleaseFlowConcurrencySlots(ctx1_completed, *completed_transition)
                 )
                 await ctx1_completed.validate_proposed_state()
+            await session.commit()
 
             assert (
                 ctx1_completed.validated_state.state_details.deployment_concurrency_lease_id
@@ -4468,6 +4470,7 @@ class TestFlowConcurrencyLimits:
                     ReleaseFlowConcurrencySlots(ctx, *completed_transition)
                 )
                 await ctx.validate_proposed_state()
+        await session.commit()
 
         assert ctx.response_status == SetStateStatus.ACCEPT
         lease_storage = get_concurrency_lease_storage()
@@ -4573,6 +4576,7 @@ class TestFlowConcurrencyLimits:
             await completed_ctx.validate_proposed_state()
 
         assert completed_ctx.response_status == SetStateStatus.ACCEPT
+        await session.commit()
         assert await lease_storage.read_lease(lease_id) is None
         await assert_deployment_concurrency_limit(
             session, deployment, expected_limit=1, expected_active_slots=0
@@ -4609,6 +4613,7 @@ class TestFlowConcurrencyLimits:
                 ReleaseFlowConcurrencySlots(scheduled_ctx, *scheduled_transition)
             )
             await scheduled_ctx.validate_proposed_state()
+        await session.commit()
 
         assert scheduled_ctx.response_status == SetStateStatus.ACCEPT
 
@@ -4656,6 +4661,7 @@ class TestFlowConcurrencyLimits:
         assert rescheduled_ctx.response_status == SetStateStatus.ACCEPT
 
         lease_storage = get_concurrency_lease_storage()
+        await session.commit()
         assert await lease_storage.read_lease(lease_id) is None
         await assert_deployment_concurrency_limit(
             session, deployment, expected_limit=1, expected_active_slots=0
@@ -4743,6 +4749,7 @@ class TestFlowConcurrencyLimits:
         assert rescheduled_ctx.response_status == SetStateStatus.ACCEPT
 
         lease_storage = get_concurrency_lease_storage()
+        await session.commit()
         assert await lease_storage.read_lease(lease_id) is None
         await assert_deployment_concurrency_limit(
             session, deployment, expected_limit=1, expected_active_slots=0
@@ -4791,11 +4798,6 @@ class TestFlowConcurrencyLimits:
             session, deployment, expected_limit=1, expected_active_slots=1
         )
 
-    @pytest.mark.xfail(
-        strict=True,
-        raises=ExpectedDeploymentConcurrencyAcquisitionAbortRace,
-        reason="An external lease can outlive a rolled-back slot acquisition",
-    )
     async def test_acquisition_abort_reaper_preserves_replacement_slot(
         self,
         session: AsyncSession,
@@ -5322,7 +5324,12 @@ class TestFlowConcurrencyLimits:
 
         # Move to Cancelling state (should still hold the slot)
         ctx2 = await initialize_orchestration(
-            session, "flow", *cancelling_transition, deployment_id=deployment.id
+            session,
+            "flow",
+            *cancelling_transition,
+            deployment_id=deployment.id,
+            run_override=ctx1.run,
+            initial_details=ctx1.validated_state.state_details,
         )
         async with contextlib.AsyncExitStack() as stack:
             ctx2 = await stack.enter_async_context(
@@ -5337,7 +5344,12 @@ class TestFlowConcurrencyLimits:
 
         # Move to Cancelled state (should release the slot)
         ctx3 = await initialize_orchestration(
-            session, "flow", *cancelled_transition, deployment_id=deployment.id
+            session,
+            "flow",
+            *cancelled_transition,
+            deployment_id=deployment.id,
+            run_override=ctx2.run,
+            initial_details=ctx1.validated_state.state_details,
         )
         async with contextlib.AsyncExitStack() as stack:
             ctx3 = await stack.enter_async_context(
@@ -5345,6 +5357,7 @@ class TestFlowConcurrencyLimits:
             )
             await ctx3.validate_proposed_state()
 
+        await session.commit()
         await assert_deployment_concurrency_limit(session, deployment, 1, 0)
 
         # Verify that the concurrency slot can be secured again
@@ -5391,7 +5404,12 @@ class TestFlowConcurrencyLimits:
 
         # Move to running state
         ctx2 = await initialize_orchestration(
-            session, "flow", *running_transition, deployment_id=deployment.id
+            session,
+            "flow",
+            *running_transition,
+            deployment_id=deployment.id,
+            run_override=ctx1.run,
+            initial_details=ctx1.validated_state.state_details,
         )
         async with contextlib.AsyncExitStack() as stack:
             ctx2 = await stack.enter_async_context(
@@ -5405,7 +5423,12 @@ class TestFlowConcurrencyLimits:
 
         # Now move to completed
         ctx2 = await initialize_orchestration(
-            session, "flow", *completed_transition, deployment_id=deployment.id
+            session,
+            "flow",
+            *completed_transition,
+            deployment_id=deployment.id,
+            run_override=ctx2.run,
+            initial_details=ctx1.validated_state.state_details,
         )
         async with contextlib.AsyncExitStack() as stack:
             ctx2 = await stack.enter_async_context(
@@ -5414,6 +5437,7 @@ class TestFlowConcurrencyLimits:
             await ctx2.validate_proposed_state()
 
         # Slot is released
+        await session.commit()
         await assert_deployment_concurrency_limit(session, deployment, 1, 0)
 
     async def test_error_handling(
@@ -5566,14 +5590,25 @@ class TestFlowConcurrencyLimits:
         assert ctx.response_status == SetStateStatus.REJECT
 
         # The fizzled rule should have caused cleanup to revert the concurrency slot
-
+        await session.commit()
         await assert_deployment_concurrency_limit(session, deployment, 1, 0)
 
-        # There should be no active leases
-
+        # Cleanup commits claim release before revoking its external lease.
         lease_storage = get_concurrency_lease_storage()
         lease_ids = await lease_storage.read_active_lease_ids()
         assert len(lease_ids) == 0
+        claims = list(
+            (
+                await session.scalars(
+                    sa.select(orm.DeploymentConcurrencyClaim).where(
+                        orm.DeploymentConcurrencyClaim.concurrency_limit_id
+                        == deployment.concurrency_limit_id
+                    )
+                )
+            ).all()
+        )
+        assert len(claims) == 1
+        assert claims[0].released is True
 
     async def test_clear_lease_id_on_for_old_client_versions(
         self,
@@ -5912,6 +5947,7 @@ class TestFlowConcurrencyLimits:
         )
 
         assert completed_ctx.response_status == SetStateStatus.ACCEPT
+        await session.commit()
         assert await lease_storage.read_lease(lease_id) is None
         assert await lease_storage.read_lease(other_lease_id) is not None
         await assert_deployment_concurrency_limit(
@@ -6140,15 +6176,18 @@ class TestFlowConcurrencyLimits:
 
         # The paused process dies, the repossessor releases the slot of its
         # expired lease, and another run takes the slot.
-        await concurrency_limits_v2.bulk_decrement_active_slots(
-            session=session,
-            concurrency_limit_ids=[deployment.concurrency_limit_id],
-            slots=1,
+        await session.commit()
+        lease_storage = get_concurrency_lease_storage()
+        assert await lease_storage.renew_lease(lease_id, datetime.timedelta(seconds=-1))
+        await revoke_expired_lease(
+            lease_id,
+            db=provide_database_interface(),
+            lease_storage=lease_storage,
         )
-        await get_concurrency_lease_storage().revoke_lease(lease_id)
         await self.secure_concurrency_slot(
             session, initialize_orchestration, deployment
         )
+        await session.commit()
         await assert_deployment_concurrency_limit(
             session, deployment, expected_limit=2, expected_active_slots=2
         )
@@ -6167,6 +6206,7 @@ class TestFlowConcurrencyLimits:
         )
 
         assert exit_ctx.response_status == SetStateStatus.ACCEPT
+        await session.commit()
         await assert_deployment_concurrency_limit(
             session, deployment, expected_limit=2, expected_active_slots=2
         )
@@ -6262,6 +6302,7 @@ class TestFlowConcurrencyLimits:
         )
 
         assert cancelled_ctx.response_status == SetStateStatus.ACCEPT
+        await session.commit()
         assert await lease_storage.read_lease(lease_id) is None
         await assert_deployment_concurrency_limit(
             session, deployment, expected_limit=1, expected_active_slots=0
@@ -6346,6 +6387,7 @@ class TestFlowConcurrencyLimits:
 
         assert suspended_ctx.response_status == SetStateStatus.ACCEPT
         lease_storage = get_concurrency_lease_storage()
+        await session.commit()
         assert await lease_storage.read_lease(lease_id) is None
         await assert_deployment_concurrency_limit(
             session, deployment, expected_limit=2, expected_active_slots=1

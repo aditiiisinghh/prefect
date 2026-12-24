@@ -19,8 +19,10 @@ from prefect.server.concurrency.lease_storage import (
 from prefect.server.concurrency.lease_storage.filesystem import ConcurrencyLeaseStorage
 from prefect.server.database import PrefectDBInterface
 from prefect.server.models.concurrency_limits_v2 import (
+    bulk_increment_active_slots,
     bulk_update_denied_slots,
     create_concurrency_limit,
+    create_deployment_concurrency_claim,
     read_concurrency_limit,
 )
 from prefect.server.schemas.core import ConcurrencyLimitV2
@@ -272,6 +274,36 @@ async def test_update_concurrency_limit_by_id(
     )
     assert limit
     assert str(limit.name) == "new-name"
+
+
+async def test_update_active_slots_preserves_deployment_claim(
+    concurrency_limit: ConcurrencyLimitV2,
+    client: AsyncClient,
+    session: AsyncSession,
+):
+    lease_id = uuid.uuid4()
+    assert await bulk_increment_active_slots(session, [concurrency_limit.id], 1)
+    await create_deployment_concurrency_claim(
+        session=session,
+        lease_id=lease_id,
+        concurrency_limit_id=concurrency_limit.id,
+        slots=1,
+    )
+    await session.commit()
+
+    response = await client.patch(
+        f"/v2/concurrency_limits/{concurrency_limit.id}",
+        json=client_schemas.actions.ConcurrencyLimitV2Update(active_slots=0).model_dump(
+            mode="json", exclude_unset=True
+        ),
+    )
+    assert response.status_code == 204, response.text
+
+    limit = await read_concurrency_limit(
+        session, concurrency_limit_id=concurrency_limit.id
+    )
+    assert limit is not None
+    assert limit.active_slots == 1
 
 
 async def test_update_concurrency_limit_does_not_persist_decayed_active_slots(

@@ -103,6 +103,14 @@ async def _release_concurrency_lease(
     fallback_slots: int = 1,
 ) -> None:
     lease_storage = get_concurrency_lease_storage()
+    claim_released = await concurrency_limits_v2.release_deployment_concurrency_claim(
+        session=session,
+        lease_id=lease_id,
+    )
+    if claim_released is not None:
+        _queue_lease_revocation(session, lease_id)
+        return
+
     lease = await lease_storage.read_lease(lease_id=lease_id)
     if not lease:
         logger.warning(f"Lease {lease_id} not found during release")
@@ -132,6 +140,17 @@ async def _release_concurrency_lease(
 _PENDING_LEASE_REVOCATIONS = "prefect_pending_concurrency_lease_revocations"
 
 
+def _queue_lease_revocation(session: AsyncSession, lease_id: UUID) -> None:
+    sync_session = session.sync_session
+    pending: list[UUID] | None = sync_session.info.get(_PENDING_LEASE_REVOCATIONS)
+    if pending is None:
+        pending = sync_session.info[_PENDING_LEASE_REVOCATIONS] = []
+        event.listen(sync_session, "after_commit", _revoke_pending_leases)
+        event.listen(sync_session, "after_soft_rollback", _discard_pending_leases)
+    if lease_id not in pending:
+        pending.append(lease_id)
+
+
 async def _release_concurrency_lease_on_commit(
     session: AsyncSession, lease_id: UUID
 ) -> None:
@@ -146,6 +165,14 @@ async def _release_concurrency_lease_on_commit(
     sync_session = session.sync_session
     pending: list[UUID] | None = sync_session.info.get(_PENDING_LEASE_REVOCATIONS)
     if pending is not None and lease_id in pending:
+        return
+
+    claim_released = await concurrency_limits_v2.release_deployment_concurrency_claim(
+        session=session,
+        lease_id=lease_id,
+    )
+    if claim_released is not None:
+        _queue_lease_revocation(session, lease_id)
         return
 
     lease = await get_concurrency_lease_storage().read_lease(lease_id=lease_id)
@@ -740,8 +767,18 @@ class SecureFlowConcurrencySlots(FlowRunOrchestrationRule):
                 resource_ids=[deployment.concurrency_limit_id],
                 metadata=ConcurrencyLimitLeaseMetadata(
                     slots=1,
+                    deployment_claim=True,
+                    holder=ConcurrencyLeaseHolder(
+                        type="flow_run", id=str(context.run.id)
+                    ),
                 ),
                 ttl=datetime.timedelta(seconds=grace_period),
+            )
+            await concurrency_limits_v2.create_deployment_concurrency_claim(
+                session=context.session,
+                lease_id=lease.id,
+                concurrency_limit_id=deployment.concurrency_limit_id,
+                slots=1,
             )
             proposed_state.state_details.deployment_concurrency_lease_id = lease.id
             self._acquired_deployment_concurrency_limit_id = (
@@ -832,6 +869,7 @@ class ValidateDeploymentConcurrencyAtRunning(FlowRunOrchestrationRule):
         proposed_state: states.State[Any] | None,
         context: OrchestrationContext[orm_models.FlowRun, core.FlowRunPolicy],
     ) -> None:
+        self._reacquired_lease_id: UUID | None = None
         if initial_state is None or proposed_state is None:
             return
 
@@ -884,10 +922,16 @@ class ValidateDeploymentConcurrencyAtRunning(FlowRunOrchestrationRule):
         # Attempt atomic renewal to prevent race conditions where the lease
         # exists but hasn't expired yet
         lease_storage = get_concurrency_lease_storage()
-        renewed = await lease_storage.renew_lease(
+        renewed = await concurrency_limits_v2.renew_deployment_concurrency_claim(
+            session=context.session,
             lease_id=lease_id,
             ttl=datetime.timedelta(seconds=grace_period),
         )
+        if renewed is None:
+            renewed = await lease_storage.renew_lease(
+                lease_id=lease_id,
+                ttl=datetime.timedelta(seconds=grace_period),
+            )
 
         if renewed:
             return
@@ -912,11 +956,19 @@ class ValidateDeploymentConcurrencyAtRunning(FlowRunOrchestrationRule):
                     ttl=datetime.timedelta(seconds=grace_period),
                     metadata=ConcurrencyLimitLeaseMetadata(
                         slots=1,
+                        deployment_claim=True,
                         holder=ConcurrencyLeaseHolder(
                             type="flow_run", id=str(context.run.id)
                         ),
                     ),
                 )
+                await concurrency_limits_v2.create_deployment_concurrency_claim(
+                    session=context.session,
+                    lease_id=new_lease.id,
+                    concurrency_limit_id=deployment.concurrency_limit_id,
+                    slots=1,
+                )
+                self._reacquired_lease_id = new_lease.id
                 proposed_state.state_details.deployment_concurrency_lease_id = (
                     new_lease.id
                 )
@@ -939,6 +991,29 @@ class ValidateDeploymentConcurrencyAtRunning(FlowRunOrchestrationRule):
             ),
             reason="Deployment concurrency limit reached after lease expiry.",
         )
+
+    async def cleanup(
+        self,
+        initial_state: states.State[Any] | None,
+        validated_state: states.State[Any] | None,
+        context: OrchestrationContext[orm_models.FlowRun, core.FlowRunPolicy],
+    ) -> None:
+        lease_id = self._reacquired_lease_id
+        if (
+            lease_id is not None
+            and context.session is not None
+            and (
+                validated_state is None
+                or validated_state.state_details.deployment_concurrency_lease_id
+                != lease_id
+            )
+        ):
+            # A later orchestration rule can nullify or replace this transition.
+            # Do not leave the replacement claim detached from persisted state.
+            await _release_concurrency_lease_on_commit(
+                session=context.session,
+                lease_id=lease_id,
+            )
 
 
 class RemoveDeploymentConcurrencyLeaseForOldClientVersions(FlowRunOrchestrationRule):

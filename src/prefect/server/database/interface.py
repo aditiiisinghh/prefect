@@ -257,6 +257,13 @@ class PrefectDBInterface(metaclass=DBSingleton):
         return orm_models.ConcurrencyLimitV2
 
     @property
+    def DeploymentConcurrencyClaim(
+        self,
+    ) -> type[orm_models.DeploymentConcurrencyClaim]:
+        """A deployment concurrency lease ownership model"""
+        return orm_models.DeploymentConcurrencyClaim
+
+    @property
     def CsrfToken(self) -> type[orm_models.CsrfToken]:
         """A csrf token model"""
         return orm_models.CsrfToken

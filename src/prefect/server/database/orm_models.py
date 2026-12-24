@@ -985,6 +985,19 @@ class ConcurrencyLimitV2(Base):
     __table_args__: Any = (sa.UniqueConstraint("name"),)
 
 
+class DeploymentConcurrencyClaim(Base):
+    """SQL ownership record for a deployment concurrency lease."""
+
+    lease_id: Mapped[uuid.UUID] = mapped_column(unique=True)
+    concurrency_limit_id: Mapped[uuid.UUID] = mapped_column(
+        sa.ForeignKey("concurrency_limit_v2.id", ondelete="CASCADE"), index=True
+    )
+    slots: Mapped[int]
+    released: Mapped[bool] = mapped_column(default=False, server_default=sa.false())
+
+    __table_args__: Any = (sa.CheckConstraint("slots > 0", name="slots_positive"),)
+
+
 class BlockType(Base):
     name: Mapped[str]
     slug: Mapped[str]

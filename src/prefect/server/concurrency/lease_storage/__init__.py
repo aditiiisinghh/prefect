@@ -25,6 +25,7 @@ class ConcurrencyLimitLeaseMetadata(BaseModel):
 
     slots: int
     holder: Optional[ConcurrencyLeaseHolder] = None
+    deployment_claim: bool = False
 
 
 class ConcurrencyLeaseStorage(LeaseStorage[ConcurrencyLimitLeaseMetadata]):

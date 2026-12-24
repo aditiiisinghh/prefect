@@ -95,7 +95,7 @@ def upgrade() -> None:
         sa.ForeignKeyConstraint(
             ["concurrency_limit_id"],
             ["concurrency_limit_v2.id"],
-            name="fk_deployment_concurrency_claim__concurrency_limit_id__concurrency_limit_v2",
+            name="fk_deployment_concurrency_claim__concurrency_limit_id",
             ondelete="CASCADE",
         ),
         sa.PrimaryKeyConstraint("id", name="pk_deployment_concurrency_claim"),

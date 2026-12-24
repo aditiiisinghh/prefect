@@ -990,7 +990,12 @@ class DeploymentConcurrencyClaim(Base):
 
     lease_id: Mapped[uuid.UUID] = mapped_column(unique=True)
     concurrency_limit_id: Mapped[uuid.UUID] = mapped_column(
-        sa.ForeignKey("concurrency_limit_v2.id", ondelete="CASCADE"), index=True
+        sa.ForeignKey(
+            "concurrency_limit_v2.id",
+            name="fk_deployment_concurrency_claim__concurrency_limit_id",
+            ondelete="CASCADE",
+        ),
+        index=True,
     )
     slots: Mapped[int]
     released: Mapped[bool] = mapped_column(default=False, server_default=sa.false())

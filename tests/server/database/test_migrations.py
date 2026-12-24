@@ -24,6 +24,7 @@ from prefect.server.database.interface import DBSingleton, PrefectDBInterface
 from prefect.server.database.orm_models import (
     AioSqliteORMConfiguration,
     AsyncPostgresORMConfiguration,
+    DeploymentConcurrencyClaim,
 )
 from prefect.server.models.variables import read_variables
 from prefect.server.utilities.database import get_dialect
@@ -36,6 +37,51 @@ from prefect.types._datetime import now
 from prefect.utilities.asyncutils import run_sync_in_worker_thread
 
 pytestmark = [pytest.mark.service("database"), pytest.mark.clear_db]
+
+
+@pytest.mark.parametrize(
+    "dialect,revision",
+    [
+        ("sqlite", "3a91c624d100"),
+        ("postgresql", "7dc9587ae511"),
+    ],
+)
+def test_deployment_claim_migration_foreign_key_name_matches_model(
+    monkeypatch: pytest.MonkeyPatch, dialect: str, revision: str
+):
+    migration_path = (
+        Path(__file__).parents[3]
+        / f"src/prefect/server/database/_migrations/versions/{dialect}"
+        / f"2026_12_24_000000_{revision}_add_deployment_concurrency_claim.py"
+    )
+    spec = importlib.util.spec_from_file_location(
+        f"test_deployment_claim_{dialect}_migration", migration_path
+    )
+    assert spec is not None and spec.loader is not None
+    migration = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(migration)
+
+    captured: dict[str, object] = {}
+
+    class Connection:
+        def execute(self, statement, parameters=None):
+            return []
+
+    monkeypatch.setattr(
+        migration.op, "create_table", lambda name, *items: captured.update(items=items)
+    )
+    monkeypatch.setattr(migration.op, "create_index", lambda *args, **kwargs: None)
+    monkeypatch.setattr(migration.op, "get_bind", lambda: Connection())
+    migration.upgrade()
+
+    migration_foreign_key = next(
+        item for item in captured["items"] if isinstance(item, sa.ForeignKeyConstraint)
+    )
+    model_foreign_key = next(
+        iter(DeploymentConcurrencyClaim.__table__.foreign_key_constraints)
+    )
+    assert migration_foreign_key.name == model_foreign_key.name
+    assert len(migration_foreign_key.name) <= 63
 
 
 def test_deployment_claim_migration_backfills_awaiting_retry_from_lease_resource(

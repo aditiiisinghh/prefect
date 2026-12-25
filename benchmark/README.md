@@ -60,3 +60,8 @@ The script uses a detached worktree at
 `D:\Projects\prefect-agent-starting`. Keep the candidate checkout separate
 from any reference implementation. Private evaluation materials must remain
 outside both the candidate checkout and this public directory.
+
+
+## Submission review evidence
+
+Author-side evaluation and handover evidence is maintained separately in [review-evidence/README.md](review-evidence/README.md). It includes the current CI reconciliation, the supplied independent technical review, trial status, QC self-assessment, and prepared rubrics. These are supporting records, not official acceptance or authorized audit sign-offs. The candidate ZIP intentionally remains limited to candidate-facing task materials.

@@ -723,6 +723,10 @@ class TestReleaseTaskConcurrencySlotsV2Integration:
                         rule(completed_ctx, *completed_transition)
                     )
 
+        # Orchestration callers commit the release transaction before external
+        # lease storage is expected to reflect the release.
+        await session.commit()
+
         # Both limits should be completely cleaned up
         await session.refresh(v2_limit_5)
         await session.refresh(v2_limit_10)

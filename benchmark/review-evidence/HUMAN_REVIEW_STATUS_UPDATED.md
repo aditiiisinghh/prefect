@@ -23,3 +23,9 @@ The Deccan AI profile describes three human audit points. They remain pending un
 3. **Trajectory audit** — human reviewer determines whether failures are caused by the agent or the task and confirms the final decision.
 
 Do not mark this file `APPROVED` or `COMPLETE` until the corresponding authorized human-review evidence and sign-offs are recorded for each required checkpoint.
+
+## Evidence update — 25 December 2026
+
+The earlier item requesting a PostgreSQL run against the latest implementation has now been addressed at the public CI level. On source/test commit `191da73a6dee04d72c16c8ab703e78435f0234b0`, all 90 PostgreSQL 14 canonical shards and all 40 SQLite shards passed; PostgreSQL 16 server integration and client compatibility jobs also passed. See `POSTGRESQL_LATEST_HEAD_EVIDENCE.md`.
+
+The supplied independent review explicitly reviewed `e1e6b0fc1cca19135ba7687ad44de8292de204e3`, while the later `191da73...` head adds a four-line test-only transaction-boundary change. Reviewer confirmation that this delta is covered is still required. The reviewer name/role is still unfilled. Formal rubric-outcome, rollout/cheat, and trajectory audit sign-offs remain **PENDING**.

@@ -1,3 +1,4 @@
+import asyncio
 import contextlib
 import datetime
 import math
@@ -4478,6 +4479,110 @@ class TestFlowConcurrencyLimits:
         assert len(lease_ids) == 0
         await assert_deployment_concurrency_limit(
             session, deployment, expected_limit=1, expected_active_slots=0
+        )
+
+    async def test_commit_waits_for_concurrency_lease_revocation(
+        self,
+        session: AsyncSession,
+        initialize_orchestration: Callable[..., Awaitable[FlowOrchestrationContext]],
+        flow: orm.Flow,
+        monkeypatch: pytest.MonkeyPatch,
+    ):
+        deployment = await self.create_deployment_with_concurrency_limit(
+            session, 1, flow
+        )
+        ctx = await self.secure_concurrency_slot(
+            session, initialize_orchestration, deployment
+        )
+        lease_id = ctx.validated_state.state_details.deployment_concurrency_lease_id
+        assert lease_id is not None
+        await session.commit()
+
+        completed_transition = (states.StateType.PENDING, states.StateType.COMPLETED)
+        completed_ctx = await initialize_orchestration(
+            session,
+            "flow",
+            *completed_transition,
+            deployment_id=deployment.id,
+            run_override=ctx.run,
+            initial_details=ctx.validated_state.state_details,
+        )
+        await session.commit()
+
+        lease_storage = get_concurrency_lease_storage()
+        revoke_started = asyncio.Event()
+        allow_revoke = asyncio.Event()
+        original_revoke = lease_storage.revoke_lease
+
+        async def controlled_revoke(lease_id: UUID) -> None:
+            revoke_started.set()
+            await allow_revoke.wait()
+            await original_revoke(lease_id)
+
+        monkeypatch.setattr(lease_storage, "revoke_lease", controlled_revoke)
+
+        async def release_in_transaction() -> None:
+            async with session.begin():
+                async with contextlib.AsyncExitStack() as stack:
+                    transitioned_ctx = await stack.enter_async_context(
+                        ReleaseFlowConcurrencySlots(
+                            completed_ctx, *completed_transition
+                        )
+                    )
+                    await transitioned_ctx.validate_proposed_state()
+
+        transaction_task = asyncio.create_task(release_in_transaction())
+        await revoke_started.wait()
+        assert not transaction_task.done()
+        allow_revoke.set()
+        await transaction_task
+
+        assert await lease_storage.read_lease(lease_id) is None
+
+    async def test_rollback_does_not_revoke_lease_without_deployment_claim(
+        self,
+        session: AsyncSession,
+        initialize_orchestration: Callable[..., Awaitable[FlowOrchestrationContext]],
+        flow: orm.Flow,
+    ):
+        deployment = await self.create_deployment_with_concurrency_limit(
+            session, 1, flow
+        )
+        limit_id = deployment.concurrency_limit_id
+        assert limit_id is not None
+        assert await concurrency_limits_v2.bulk_increment_active_slots(
+            session, [limit_id], 1
+        )
+        lease_storage = get_concurrency_lease_storage()
+        lease = await lease_storage.create_lease(
+            resource_ids=[limit_id],
+            ttl=datetime.timedelta(seconds=60),
+            metadata=ConcurrencyLimitLeaseMetadata(slots=1),
+        )
+        await session.commit()
+
+        completed_transition = (states.StateType.RUNNING, states.StateType.COMPLETED)
+        completed_ctx = await initialize_orchestration(
+            session,
+            "flow",
+            *completed_transition,
+            deployment_id=deployment.id,
+            initial_details={"deployment_concurrency_lease_id": lease.id},
+        )
+        await session.commit()
+
+        db = provide_database_interface()
+        async with db.database_config.begin_transaction(session) as transaction:
+            async with contextlib.AsyncExitStack() as stack:
+                completed_ctx = await stack.enter_async_context(
+                    ReleaseFlowConcurrencySlots(completed_ctx, *completed_transition)
+                )
+                await completed_ctx.validate_proposed_state()
+            await transaction.rollback()
+
+        assert await lease_storage.read_lease(lease.id) is not None
+        await assert_deployment_concurrency_limit(
+            session, deployment, expected_limit=1, expected_active_slots=1
         )
 
     async def test_in_process_retry_transition_does_not_release_concurrency_slots(

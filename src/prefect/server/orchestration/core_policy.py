@@ -134,7 +134,9 @@ async def _release_concurrency_lease(
     if not slots_released:
         raise RuntimeError(f"Failed to release concurrency slots for lease {lease_id}")
 
-    await lease_storage.revoke_lease(lease_id=lease.id)
+    # Lease storage is outside the database transaction. Defer revocation until
+    # commit so a rollback leaves the lease available for a later release.
+    _queue_lease_revocation(session, lease.id)
 
 
 _PENDING_LEASE_REVOCATIONS = "prefect_pending_concurrency_lease_revocations"
@@ -212,14 +214,16 @@ def _revoke_pending_leases(sync_session: Session) -> None:
                     f"Failed to revoke lease {lease_id} after commit", exc_info=True
                 )
 
-    # This listener runs inside `session.commit()`, so the revocation is
-    # scheduled on the running loop rather than awaited here.
+    # SQLAlchemy's synchronous event cannot await. PrefectAsyncSession awaits
+    # this task before its async commit returns, so committed releases are
+    # visible to callers immediately.
     try:
         asyncio.get_running_loop()
     except RuntimeError:
         run_coro_as_sync(revoke())
     else:
-        create_task(revoke())
+        task = create_task(revoke())
+        sync_session.info.setdefault("prefect_after_commit_tasks", []).append(task)
 
 
 def _discard_pending_leases(

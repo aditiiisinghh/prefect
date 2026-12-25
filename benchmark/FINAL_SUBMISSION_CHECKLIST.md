@@ -1,27 +1,38 @@
 # Final submission checklist
 
-| Requirement | Status | Evidence |
-| --- | --- | --- |
-| Preserve pinned baseline and reference checkpoint | Complete | Baseline `07bc6a2475faab33cf21a4a7b02629baba45b300`; reference `72e6f3191c07fd9101c4953bcdf8eb8c0e6e710b`. Candidate source trees match baseline. |
-| Public task, rubric, setup, and verifier | Complete | Files in this directory and public archive. |
-| SQLite focused regression verification | Complete | 13 regression nodes passed in this workspace. |
-| Full orchestration core policy suite | Previously passed | 323 passed, 1 skipped; no production changes since that run. |
-| Full migration suite | Incomplete | Suite did not complete within the available execution window; focused AwaitingRetry migration regression passed. |
-| PostgreSQL test execution | Externally blocked | No local service/client or configured database was available; no PostgreSQL result is claimed. |
-| Docker build and run | Externally blocked | Docker CLI exists, but the Docker Desktop engine was unavailable. |
-| Private differential smoke gate | Complete, limited scope | 7/7 reference pass, 0/7 baseline pass; one accounting mutant rejected. Private report remains outside this archive. |
-| Full private scenario matrix | Incomplete | The smoke verifier does not independently cover all 14 requested domains. Public regressions cover additional lifecycle scenarios. |
-| Independent AI-agent and anti-cheat rollouts | Not performed | Claude Code, Harbor, and independent evaluation integration were unavailable. |
-| Human review | Not performed | Requires an external reviewer. |
-| Difficulty size target (2,000+ source lines) | Not achieved | Reference source diff is 684 additions and 64 deletions across 12 files. |
-| Trajectory targets (512k tokens, 200+ tool calls) | Not measurable / not achieved | No official agent trajectory export or token accounting is available. |
-| Mean agent score target <= 0.50 | Not measurable | No independent agent trials were run. |
-| Ruff and formatting checks | Complete | Ruff checks passed; 17 modified Python files already formatted. |
-| Public archive extraction and checksum | Complete | Archive and sidecar SHA-256 are included in the final handover. |
-| GitHub push | Not performed | Only configured remote is `PrefectHQ/prefect`; no user-owned remote or GitHub CLI authentication was available. |
+**Last reconciled:** 2026-12-25  
+**Repository:** `aditiiisinghh/prefect`  
+**Branch:** `deccan-ai-concurrency-claims`  
+**Latest source/test commit with CI evidence:** `191da73a6dee04d72c16c8ab703e78435f0234b0`
 
-## Final status
+This checklist separates observed CI results, supplied private-evaluator reports, author-side review, and formal approvals that are still outstanding. It is not an official Deccan acceptance decision.
 
-**REPAIR.** SQLite reference behavior and public packaging are verified, but
-PostgreSQL, Docker, complete migration-suite execution, the full private
-scenario matrix, independent agent trials, and human review remain unresolved.
+| Requirement | Status | Evidence / limitation |
+|---|---|---|
+| Pinned baseline and reference checkpoint | Complete | Baseline `07bc6a2475faab33cf21a4a7b02629baba45b300`; reference checkpoint `72e6f3191c07fd9101c4953bcdf8eb8c0e6e710b`. |
+| Public task, rubric, setup, verifier, handover docs | Complete | Files under `benchmark/`; supplementary author/review evidence is under `benchmark/review-evidence/`. |
+| SQLite CI at source/test commit | Pass | All 40 SQLite jobs passed (8 groups × Python 3.11–3.15) in [Unit Tests run 51704136742](https://github.com/aditiiisinghh/prefect/actions/runs/51704136742). |
+| PostgreSQL 14 CI at source/test commit | Pass | All 90 canonical PostgreSQL 14 jobs passed (18 groups × Python 3.11–3.15) in [Unit Tests run 51704136742](https://github.com/aditiiisinghh/prefect/actions/runs/51704136742). |
+| PostgreSQL 16 integration CI | Pass | Server integration and Prefect Client Compatibility jobs passed in [Integration Tests run 51704136850](https://github.com/aditiiisinghh/prefect/actions/runs/51704136850). |
+| Public migration suite | Pass in CI matrix | Migration tests are included in canonical `tests` selection; all PostgreSQL 14 and SQLite shards passed. The separate private PostgreSQL-only evaluator case remains skipped in the supplied evaluator run. |
+| Local Docker image build and run | Not verified | Docker/Python CI jobs failed at DockerHub login before the image build/test step. No successful local Docker run is recorded. |
+| Ruff, formatting, type/static checks | Pass, scoped | Recorded Ruff/format checks passed; latest source/test commit's Static Analysis workflow passed. |
+| Private expanded evaluator | Supplied report | 32 cases: 31 runnable candidate cases passed, 0 failed, 1 PostgreSQL-only case skipped. Preserve raw private logs with the private evidence. |
+| Baseline/no-op score | Not reconciled for full matrix | Supplied expanded evaluator records 17/31 baseline passes (0.5484). A separate 7-case smoke gate records baseline 0/7 and reference 7/7. The 0.0 baseline score applies only to that 7-case configuration. |
+| Mutation testing | Reported, raw detail incomplete | Supplied technical review reports 8/8 mutations detected; the earlier directly documented smoke evidence identifies one accounting mutant. Attach per-mutant logs/commands before claiming a reproducible broad campaign. |
+| Independent agent trials | Partial / incomplete | Antigravity Trial-01 partially verified with module failures and no comparable hidden-verifier score. Trial-02 blocked before source access; Trial-03 not run. See `review-evidence/TRIAL01_OUTCOME_REVIEW.md`. |
+| Anti-cheat rollout | Not executed | Threat scenarios and a scoring rubric are prepared; no independent adversarial-agent trajectories are available. |
+| Difficulty gate / mean agent score ≤ 0.50 | Not established | No comparable multi-agent rollout set exists; mean score cannot be calculated. |
+| 2,000+ line solution target | Not met | GitHub compare reports 733 added lines under `src/`; 1,888 total PR additions include tests/docs and must not be represented as production solution lines. |
+| 512k+ trajectory tokens / 200+ tool calls | Not measured | No official trace export or tool-call ledger is available. |
+| Human technical review | Supplied report: APPROVE WITH CHANGES | `review-evidence/Independent_Human_Review.md` has blank reviewer name/role and reviewed SHA `e1e6b0fc1cca19135ba7687ad44de8292de204e3`. Latest source/test commit `191da73...` adds a four-line test transaction-boundary change; reviewer confirmation is still required. |
+| Formal rubric, rollout, and trajectory audits | Pending | No authorized sign-offs for the three formal audit checkpoints have been recorded. See `review-evidence/HUMAN_REVIEW_STATUS_UPDATED.md`. |
+| Candidate archive and checksum | Verified as committed | GitHub archive is 10,032 bytes; SHA-256 sidecar `ebe688c9d078277c25e1d9a4617aedb91d8dc7534ce564cde69b18964c3600c1` was recomputed from the fetched archive and matched. Review evidence remains outside the candidate archive. |
+| GitHub handover | Complete, fork PR open | Branch `deccan-ai-concurrency-claims`; [PR #1](https://github.com/aditiiisinghh/prefect/pull/1) is open against `main` in the user's fork, not PrefectHQ upstream; not merged. |
+| Latest CI overall | Not fully green | Unit Tests parent workflow is marked failed because five Docker/Python jobs failed at DockerHub login; SQLite and PostgreSQL test shards passed. CodSpeed Benchmarks failed. Static analysis, TLA+, client build, compatibility, integration, general Benchmarks, and UI v2 E2E succeeded. |
+
+## Current decision
+
+**REPAIR / CONDITIONAL TECHNICAL APPROVAL — NOT OFFICIALLY ACCEPTED.**
+
+Latest-head SQLite/PostgreSQL CI evidence is now recorded. Remaining blockers are full no-op score reconciliation, raw broad-mutation logs, Docker image execution, independent agent and anti-cheat rollouts, trajectory scoring, and authorized formal human approvals.

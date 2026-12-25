@@ -8,6 +8,15 @@ Each time a database migration is written, an entry is included here with:
 
 This gives us a history of changes and will create merge conflicts if two migrations are made at once, flagging situations where a branch needs to be updated before merging.
 
+# Add deployment concurrency claims
+SQLite: `3a91c624d100`
+Postgres: `7dc9587ae511`
+
+Adds durable SQL ownership rows for deployment concurrency leases. Current
+PENDING, RUNNING, CANCELLING, and leased blocking-pause flow runs are backfilled
+from their persisted state details. Claim insertion/release is coupled
+transactionally to the existing aggregate slot counter.
+
 # Add worker ID to logs
 SQLite: `80b8c25269b8`
 Postgres: `eabe8d83132d`
@@ -420,3 +429,18 @@ Upgrading to an existing database to use migrations requires the use of `prefect
 
 SQLite: `9725c1cbee35`
 Postgres: `25f4b90a7a42`
+
+## Add deployment concurrency claim ownership
+
+SQLite: `3a91c624d100`
+Postgres: `7dc9587ae511`
+
+Backfills claims from persisted flow-run lease IDs and the resource IDs stored
+in each external lease. Scheduled runs are included because `AwaitingRetry`
+uses the scheduled state type. Leases unavailable from configured lease storage
+or associated with multiple resources are skipped; deployment configuration is
+not used as a substitute for historical lease ownership.
+
+Released claims are retained as idempotency tombstones. They must not be
+purged while delayed duplicate releases or reaper work can still arrive. No
+bounded cleanup horizon is currently defined, so retention is indefinite.

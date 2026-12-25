@@ -6,7 +6,7 @@ from collections.abc import AsyncIterator
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import alembic.context
 import alembic.script
@@ -24,6 +24,7 @@ from prefect.server.database.interface import DBSingleton, PrefectDBInterface
 from prefect.server.database.orm_models import (
     AioSqliteORMConfiguration,
     AsyncPostgresORMConfiguration,
+    DeploymentConcurrencyClaim,
 )
 from prefect.server.models.variables import read_variables
 from prefect.server.utilities.database import get_dialect
@@ -36,6 +37,110 @@ from prefect.types._datetime import now
 from prefect.utilities.asyncutils import run_sync_in_worker_thread
 
 pytestmark = [pytest.mark.service("database"), pytest.mark.clear_db]
+
+
+@pytest.mark.parametrize(
+    "dialect,revision",
+    [
+        ("sqlite", "3a91c624d100"),
+        ("postgresql", "7dc9587ae511"),
+    ],
+)
+def test_deployment_claim_migration_foreign_key_name_matches_model(
+    monkeypatch: pytest.MonkeyPatch, dialect: str, revision: str
+):
+    migration_path = (
+        Path(__file__).parents[3]
+        / f"src/prefect/server/database/_migrations/versions/{dialect}"
+        / f"2026_12_24_000000_{revision}_add_deployment_concurrency_claim.py"
+    )
+    spec = importlib.util.spec_from_file_location(
+        f"test_deployment_claim_{dialect}_migration", migration_path
+    )
+    assert spec is not None and spec.loader is not None
+    migration = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(migration)
+
+    captured: dict[str, object] = {}
+
+    class Connection:
+        def execute(self, statement, parameters=None):
+            return []
+
+    monkeypatch.setattr(
+        migration.op, "create_table", lambda name, *items: captured.update(items=items)
+    )
+    monkeypatch.setattr(migration.op, "create_index", lambda *args, **kwargs: None)
+    monkeypatch.setattr(migration.op, "get_bind", lambda: Connection())
+    migration.upgrade()
+
+    migration_foreign_key = next(
+        item for item in captured["items"] if isinstance(item, sa.ForeignKeyConstraint)
+    )
+    model_foreign_key = next(
+        iter(DeploymentConcurrencyClaim.__table__.foreign_key_constraints)
+    )
+    assert migration_foreign_key.name == model_foreign_key.name
+    assert len(migration_foreign_key.name) <= 63
+
+
+def test_deployment_claim_migration_backfills_awaiting_retry_from_lease_resource(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """Scheduled retries retain their lease's original limit association."""
+    migration_path = (
+        Path(__file__).parents[3]
+        / "src/prefect/server/database/_migrations/versions/sqlite"
+        / "2026_12_24_000000_3a91c624d100_add_deployment_concurrency_claim.py"
+    )
+    spec = importlib.util.spec_from_file_location(
+        "test_deployment_claim_migration", migration_path
+    )
+    assert spec is not None and spec.loader is not None
+    migration = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(migration)
+
+    lease_id = uuid4()
+    original_limit_id = uuid4()
+    rows = [
+        SimpleNamespace(
+            state_type="SCHEDULED",
+            state_details=json.dumps(
+                {"deployment_concurrency_lease_id": str(lease_id)}
+            ),
+        )
+    ]
+
+    class Connection:
+        inserts: list[dict[str, str]] = []
+
+        def execute(self, statement, parameters=None):
+            if parameters is None:
+                return rows
+            self.inserts.append(parameters)
+            return None
+
+    connection = Connection()
+    storage = SimpleNamespace(
+        read_lease=AsyncMock(
+            return_value=SimpleNamespace(resource_ids=[original_limit_id])
+        )
+    )
+    monkeypatch.setattr(
+        "prefect.server.concurrency.lease_storage.get_concurrency_lease_storage",
+        lambda: storage,
+    )
+    migration._backfill_claims(connection)
+
+    assert connection.inserts == [
+        {
+            "id": connection.inserts[0]["id"],
+            "lease_id": str(lease_id),
+            "concurrency_limit_id": str(original_limit_id),
+        }
+    ]
+    UUID(connection.inserts[0]["id"])
+    storage.read_lease.assert_awaited_once_with(lease_id)
 
 
 @contextlib.asynccontextmanager

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import logging
 import sqlite3
 import ssl
@@ -10,7 +11,7 @@ from collections.abc import AsyncGenerator, Hashable
 from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from contextvars import ContextVar
 from functools import partial
-from typing import Any, Optional
+from typing import Any, Optional, cast
 
 import sqlalchemy as sa
 from sqlalchemy import AdaptedConnection, event
@@ -48,6 +49,38 @@ logfire: Any | None = configure_logfire()
 SQLITE_BEGIN_MODE: ContextVar[Optional[str]] = ContextVar(  # novm
     "SQLITE_BEGIN_MODE", default=None
 )
+
+_AFTER_COMMIT_TASKS = "prefect_after_commit_tasks"
+
+
+class PrefectAsyncSession(AsyncSession):
+    """Async session that waits for asynchronous after-commit work to finish."""
+
+    async def _wait_for_after_commit_tasks(self) -> None:
+        tasks = self.sync_session.info.pop(_AFTER_COMMIT_TASKS, [])
+        if tasks:
+            await asyncio.gather(*tasks)
+
+    async def commit(self) -> None:
+        await super().commit()
+        await self._wait_for_after_commit_tasks()
+
+    def begin(self, nested: bool = False) -> AsyncSessionTransaction:
+        return PrefectAsyncSessionTransaction(self, nested=nested)
+
+
+class PrefectAsyncSessionTransaction(AsyncSessionTransaction):
+    """Wait for session after-commit work on transaction context completion."""
+
+    async def commit(self) -> None:
+        await super().commit()
+        await cast(PrefectAsyncSession, self.session)._wait_for_after_commit_tasks()
+
+    async def __aexit__(self, type_: Any, value: Any, traceback: Any) -> None:
+        await super().__aexit__(type_, value, traceback)
+        if type_ is None:
+            await cast(PrefectAsyncSession, self.session)._wait_for_after_commit_tasks()
+
 
 _EngineCacheKey: TypeAlias = tuple[AbstractEventLoop, str, bool, Optional[float]]
 ENGINES: dict[_EngineCacheKey, AsyncEngine] = {}
@@ -414,7 +447,7 @@ class AsyncPostgresConfiguration(BaseDatabaseConfiguration):
         Args:
             engine: a sqlalchemy engine
         """
-        return AsyncSession(engine, expire_on_commit=False)
+        return PrefectAsyncSession(engine, expire_on_commit=False)
 
     @asynccontextmanager
     async def begin_transaction(
@@ -622,7 +655,7 @@ class AioSqliteConfiguration(BaseDatabaseConfiguration):
         Args:
             engine: a sqlalchemy engine
         """
-        return AsyncSession(engine, expire_on_commit=False)
+        return PrefectAsyncSession(engine, expire_on_commit=False)
 
     async def create_db(
         self, connection: AsyncConnection, base_metadata: sa.MetaData

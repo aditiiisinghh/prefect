@@ -10,7 +10,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
 
 from prefect.server import models, schemas
-from prefect.server.database import PrefectDBInterface
+from prefect.server.database import PrefectDBInterface, orm_models
 from prefect.server.models.concurrency_limits_v2 import (
     MINIMUM_OCCUPANCY_SECONDS_PER_SLOT,
     bulk_decrement_active_slots,
@@ -18,10 +18,12 @@ from prefect.server.models.concurrency_limits_v2 import (
     bulk_read_concurrency_limits,
     bulk_update_denied_slots,
     create_concurrency_limit,
+    create_deployment_concurrency_claim,
     delete_concurrency_limit,
     denied_slots_after_decay,
     read_all_concurrency_limits,
     read_concurrency_limit,
+    release_deployment_concurrency_claim,
     update_concurrency_limit,
 )
 from prefect.server.schemas.actions import (
@@ -99,6 +101,53 @@ async def test_create_concurrency_limit(session: AsyncSession):
     assert concurrency_limit.name == "test_limit"
     assert concurrency_limit.limit == 10
     assert concurrency_limit.slot_decay_per_second == 0.5
+
+
+async def test_global_decrement_preserves_deployment_claims(
+    session: AsyncSession,
+    concurrency_limit: ConcurrencyLimitV2,
+):
+    assert await bulk_increment_active_slots(
+        session=session,
+        concurrency_limit_ids=[concurrency_limit.id],
+        slots=2,
+    )
+    lease_id = uuid4()
+    await create_deployment_concurrency_claim(
+        session=session,
+        lease_id=lease_id,
+        concurrency_limit_id=concurrency_limit.id,
+        slots=1,
+    )
+    await session.flush()
+
+    assert await bulk_decrement_active_slots(
+        session=session,
+        concurrency_limit_ids=[concurrency_limit.id],
+        slots=5,
+    )
+    limit = await read_concurrency_limit(
+        session=session,
+        concurrency_limit_id=concurrency_limit.id,
+    )
+    assert limit is not None
+    await session.refresh(limit)
+    assert limit.active_slots == 1
+
+    assert await release_deployment_concurrency_claim(
+        session=session,
+        lease_id=lease_id,
+    )
+    assert (
+        await release_deployment_concurrency_claim(
+            session=session,
+            lease_id=lease_id,
+        )
+        is False
+    )
+    await session.flush()
+    await session.refresh(limit)
+    assert limit.active_slots == 0
 
 
 async def test_create_concurrency_limit_with_invalid_name_raises(session: AsyncSession):
@@ -232,6 +281,61 @@ async def test_update_concurrency_limit_by_id(
 
     assert refreshed
     assert refreshed.name == "new-name"
+
+
+async def test_direct_active_slots_update_preserves_deployment_claim(
+    concurrency_limit: ConcurrencyLimitV2, session: AsyncSession
+):
+    lease_id = uuid4()
+    await bulk_increment_active_slots(session, [concurrency_limit.id], 1)
+    await create_deployment_concurrency_claim(
+        session=session,
+        lease_id=lease_id,
+        concurrency_limit_id=concurrency_limit.id,
+        slots=1,
+    )
+    await session.commit()
+
+    await update_concurrency_limit(
+        session=session,
+        concurrency_limit=ConcurrencyLimitV2Update(active_slots=0),
+        concurrency_limit_id=concurrency_limit.id,
+    )
+    await session.commit()
+
+    refreshed = await read_concurrency_limit(
+        session, concurrency_limit_id=concurrency_limit.id
+    )
+    assert refreshed is not None
+    assert refreshed.active_slots == 1
+
+
+async def test_deployment_claim_and_slot_update_roll_back_together(
+    concurrency_limit: ConcurrencyLimitV2, session: AsyncSession
+):
+    lease_id = uuid4()
+    with pytest.raises(RuntimeError, match="rollback claim transaction"):
+        async with session.begin_nested():
+            assert await bulk_increment_active_slots(session, [concurrency_limit.id], 1)
+            await create_deployment_concurrency_claim(
+                session=session,
+                lease_id=lease_id,
+                concurrency_limit_id=concurrency_limit.id,
+                slots=1,
+            )
+            raise RuntimeError("rollback claim transaction")
+
+    refreshed = await read_concurrency_limit(
+        session, concurrency_limit_id=concurrency_limit.id
+    )
+    claim = await session.scalar(
+        sa.select(orm_models.DeploymentConcurrencyClaim).where(
+            orm_models.DeploymentConcurrencyClaim.lease_id == lease_id
+        )
+    )
+    assert refreshed is not None
+    assert refreshed.active_slots == 0
+    assert claim is None
 
 
 async def test_update_concurrency_limit_with_id_not_found(

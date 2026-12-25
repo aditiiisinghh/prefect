@@ -377,6 +377,14 @@ async def cleanup_flow_run_concurrency_slots(
             schemas.states.StateType.CANCELLING,
         )
     ):
+        lease_id = flow_run.state.state_details.deployment_concurrency_lease_id
+        if lease_id is not None:
+            await _release_concurrency_lease_on_commit(
+                session=session,
+                lease_id=lease_id,
+            )
+            return
+
         deployment = await models.deployments.read_deployment(
             session, flow_run.deployment_id
         )

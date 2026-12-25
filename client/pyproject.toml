@@ -81,6 +81,8 @@ source = "versioningit"
 
 [tool.versioningit.vcs]
 match = ["[0-9]*.[0-9]*.[0-9]*", "[0-9]*.[0-9]*.[0-9]*.dev[0-9]*"]
+# The staged client build can have a Git checkout without any matching tags.
+default-tag = "3.9.0"
 
 [tool.versioningit.write]
 method = { module = "write_build_info", value = "write_build_info", module-dir = "tools" }

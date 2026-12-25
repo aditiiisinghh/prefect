@@ -330,7 +330,9 @@ async def bulk_increment_active_slots(
             for limit in acquired_limits
         ]
     else:
-        async with db.session_context(begin_transaction=True) as session:
+        async with db.session_context(
+            begin_transaction=True, with_for_update=True
+        ) as session:
             raise await _generate_concurrency_locked_response(
                 session=session,
                 limits=acquired_limits,
@@ -355,7 +357,9 @@ async def bulk_increment_active_slots_with_lease(
     ),
     db: PrefectDBInterface = Depends(aprovide_database_interface),
 ) -> ConcurrencyLimitWithLeaseResponse:
-    async with db.session_context(begin_transaction=True) as session:
+    async with db.session_context(
+        begin_transaction=True, with_for_update=True
+    ) as session:
         acquired_limits, acquired = await _acquire_concurrency_slots(
             session=session,
             names=names,
@@ -447,17 +451,34 @@ async def bulk_decrement_active_slots_with_lease(
     lease_storage = get_concurrency_lease_storage()
     lease = await lease_storage.read_lease(lease_id)
     if not lease:
+        async with db.session_context(
+            begin_transaction=True, with_for_update=True
+        ) as session:
+            await models.concurrency_limits_v2.release_deployment_concurrency_claim(
+                session=session,
+                lease_id=lease_id,
+            )
         return
 
     occupancy_seconds = (datetime.now(timezone.utc) - lease.created_at).total_seconds()
 
-    async with db.session_context(begin_transaction=True) as session:
-        await models.concurrency_limits_v2.bulk_decrement_active_slots(
-            session=session,
-            concurrency_limit_ids=lease.resource_ids,
-            slots=lease.metadata.slots if lease.metadata else 0,
-            occupancy_seconds=occupancy_seconds,
+    async with db.session_context(
+        begin_transaction=True, with_for_update=True
+    ) as session:
+        claim_released = (
+            await models.concurrency_limits_v2.release_deployment_concurrency_claim(
+                session=session,
+                lease_id=lease_id,
+                occupancy_seconds=occupancy_seconds,
+            )
         )
+        if claim_released is None:
+            await models.concurrency_limits_v2.bulk_decrement_active_slots(
+                session=session,
+                concurrency_limit_ids=lease.resource_ids,
+                slots=lease.metadata.slots if lease.metadata else 0,
+                occupancy_seconds=occupancy_seconds,
+            )
     await lease_storage.revoke_lease(lease_id)
 
 
@@ -471,25 +492,31 @@ async def renew_concurrency_lease(
         description="The duration of the lease in seconds.",
         embed=True,
     ),
+    db: PrefectDBInterface = Depends(aprovide_database_interface),
 ) -> None:
     lease_storage = get_concurrency_lease_storage()
-
-    # Atomically renew the lease (checks existence and updates index in single operation)
-    renewed = await lease_storage.renew_lease(
-        lease_id=lease_id,
-        ttl=timedelta(seconds=lease_duration),
-    )
+    async with db.session_context(
+        begin_transaction=True, with_for_update=True
+    ) as session:
+        renewed = await models.concurrency_limits_v2.renew_deployment_concurrency_claim(
+            session=session,
+            lease_id=lease_id,
+            ttl=timedelta(seconds=lease_duration),
+        )
+        if renewed is None:
+            renewed = await lease_storage.renew_lease(
+                lease_id=lease_id,
+                ttl=timedelta(seconds=lease_duration),
+            )
 
     # Handle the three possible return values:
     # - True: lease successfully renewed
     # - False: lease not found or expired
     # - None: legacy implementation (check lease existence to determine success)
-    lease = None
     if renewed is None:
-        # Legacy implementation returned None - check if lease actually exists
-        lease = await lease_storage.read_lease(lease_id)
+        renewed = await lease_storage.read_lease(lease_id) is not None
 
-    if renewed is False or (renewed is None and lease is None):
+    if renewed is False:
         raise HTTPException(
             status_code=status.HTTP_410_GONE,
             detail="Lease not found - it may have expired or been revoked",
